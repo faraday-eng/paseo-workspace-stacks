@@ -10,12 +10,12 @@ Group the workspaces with metadata, passed to create_workspace or update_workspa
 - \`stackOrder\`: a number (not a string) giving the merge order: 1, 2, 3.
 - \`stackNote\`: optional, a few words on what the order depends on, such as "merge after #123".
 
-Also put your own workspace in the stack: call update_workspace without a workspaceId and set the same \`stack\` with \`stackOrder\` 0. When the merge order changes, update \`stackOrder\` on the workspaces involved.`;
+If your own workspace has no \`stack\` yet, put it in this one: call update_workspace without a workspaceId and set the same \`stack\` with \`stackOrder\` 0. If it already belongs to another stack, leave it there. When the merge order changes, update \`stackOrder\` on the workspaces involved.`;
 
 export function addStackInstructions(server: PluginServerContext) {
   return server.addHook("agent.open.before", async ({ request }) => {
-    // Background helpers and history-only opens never open pull requests.
-    if (request.background || request.purpose === "history") {
+    // A history-only open runs no turn, and Paseo ignores prompt appends for it.
+    if (request.purpose === "history") {
       return undefined;
     }
     return {
