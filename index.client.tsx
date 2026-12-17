@@ -1,11 +1,11 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { StacksView } from "./client/stacks-view";
+import { WorkspacesView } from "./client/workspaces-view";
 
 export default function contribute(client: PluginClientContext) {
   return client.addSidebarView({
     id: "stacks",
-    title: "Workspace stacks",
-    description: "Groups related workspaces and keeps each group in its set order.",
-    Component: StacksView,
+    title: "Workspaces by creator",
+    description: "Nests each workspace under the session that created it.",
+    Component: WorkspacesView,
   });
 }

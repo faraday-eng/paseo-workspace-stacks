@@ -1,19 +1,17 @@
-Workspace stacks is a sidebar view that groups related workspaces and keeps each group in a set order. It is meant for work split across several pull requests that have a merge order.
+Workspaces by creator is a sidebar view that nests each workspace under the session that created it. It is meant for an overseer session that fans work out into several sessions and pull requests: everything it started stays together, in the order it was created, instead of scattering through the list.
 
 ## How workspaces are grouped
 
-Within each project, a workspace joins the stack named by its own `stack` metadata. Without one, it joins the stack its own children were named into, or else its creator's stack. When its children are in several stacks, it joins the stack of the earliest-created one. Hidden and archiving workspaces never name a stack. Workspaces in no stack are grouped with the workspace whose agent created them. A group with one workspace shows as a plain row.
+When an agent creates a workspace with Paseo's create_workspace tool, Paseo records the creating workspace. The view nests each workspace under that creator, at any depth and across projects. Each group sits in its creator's project section, and a workspace from another project is tagged with its project name. Groups are ordered by their most recently active member. A workspace nobody created is a plain row. A creator that has been archived, or is hidden as a background workspace, still heads its group with the title it had while the view could see it; after an app restart an archived creator shows as an archived session. Creators are only recorded on the same host, so work an overseer starts on another host is not grouped.
 
-Inside a stack, workspaces with a `stackOrder` number come first, lowest first, and show it. A string such as `"2"` is ignored. The rest follow by creation time. A `stackNote` string shows on the line under the title. Stacks are ordered by their most recently active workspace, and each stack header shows its most urgent member's status.
-
-Agents set these keys through the metadata of Paseo's create and update workspace tools, for example `{ "stack": "billing-split", "stackOrder": 2, "stackNote": "merge after #101" }`.
+Workspaces created from the Paseo CLI with the agent environment removed, or by hand, have no recorded creator and appear as plain rows.
 
 ## What each row shows
 
-Each row shows the workspace's status icon, its pull request number and state with a link to it, and its checks. Pull request state stays current through one subscribed workspace list per connected host. When workspaces span more than one host, each row also names its host. A project with workspaces on several hosts shows as one section, matched by project name, with a new-workspace button per host. Two different repositories with the same name therefore share a section, and stacks with the same name in them merge.
+Each row shows the workspace's status dot, title and age, its pull request number and state with a link to it, and failed or running checks. When workspaces span more than one host, each row shows a host icon. A project with workspaces on several hosts shows as one section, matched by project name, with a new-workspace button per host. Text follows the Appearance text sizes.
 
 ## Setup and limits
 
-Requires Paseo 0.18.2 or later on the host that runs the plugin; other connected hosts need Paseo 0.18 or later. Select it under Settings > Sidebar > Sidebar view. Collapsed stacks are remembered on each device.
+Requires Paseo 0.21 or later. Select it under Settings > Sidebar > Sidebar view. Collapsed groups and projects are remembered on each device.
 
-The plugin reads workspace metadata, status and pull request state from the connected Paseo hosts and sends nothing elsewhere. Only one parent level is followed. Pinned workspaces are not shown first. Background workspaces and workspaces being archived are hidden. Labels, running services and the workspace context menu from Paseo's own rows are not shown.
+The plugin reads workspace status, titles, creators and pull request state from the connected Paseo hosts and sends nothing elsewhere. Paseo doesn't give plugins a host's configured icon, so the host icon is a laptop for workspaces under /Users or on a Windows drive and a server otherwise. Two different repositories with the same name share a section. The view reads the first 200 workspaces of each host; past that, later workspaces show no pull request, and creators among them can be mislabelled or out of order. Pinned workspaces are not shown first. Background workspaces and workspaces being archived are hidden. Labels, running services and the workspace context menu from Paseo's own rows are not shown.

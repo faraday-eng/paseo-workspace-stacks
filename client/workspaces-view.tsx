@@ -1,0 +1,509 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import {
+  useHosts,
+  useProject,
+  useProjects,
+  useSettings,
+  useWorkspaces,
+  type Group,
+  type PluginSidebarViewProps,
+  type ProjectRef,
+  type SettingsState,
+} from "@getpaseo/plugin/client";
+import { Icon, ProjectIcon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { collapsedGroups } from "../shared/collapsed-groups";
+import { byMostRecentActivity, isShownInSidebar } from "./activity";
+import { fontSizes, hostIconName } from "./glyphs";
+import { HostFeed, useLineages } from "./host-feed";
+import {
+  addressKey,
+  buildForest,
+  countDescendants,
+  creatorKey,
+  firstShownWorkspace,
+  type TreeNode,
+} from "./tree";
+import { AbsentRow, WorkspaceRow, type Expander, type HostLabelFor } from "./workspace-row";
+
+const AGE_REFRESH_MS = 30_000;
+// Deeper levels stop indenting so a long chain still fits a narrow sidebar.
+const MAX_INDENTED_DEPTH = 3;
+
+interface CollapsedGroups {
+  isCollapsed(key: string): boolean;
+  toggle(key: string): void;
+}
+
+interface ViewContext {
+  view: PluginSidebarViewProps;
+  now: number;
+  collapsed: CollapsedGroups;
+  hostLabelFor: HostLabelFor;
+  /** Section title of each project, by project address key. */
+  sectionByProjectKey: ReadonlyMap<string, string>;
+}
+
+interface SectionContext extends ViewContext {
+  /** Address keys of the section's projects, one per host it is on. */
+  sectionProjectKeys: ReadonlySet<string>;
+}
+
+interface ProjectSectionProps {
+  title: string;
+  projects: readonly ProjectRef[];
+  roots: readonly TreeNode[];
+  context: ViewContext;
+}
+
+interface ProjectHeadingProps {
+  title: string;
+  projects: readonly ProjectRef[];
+  collapsed: boolean;
+  toggle(): void;
+  view: PluginSidebarViewProps;
+}
+
+interface NewWorkspaceButtonProps {
+  project: ProjectRef;
+  projectTitle: string;
+  showHost: boolean;
+  view: PluginSidebarViewProps;
+}
+
+interface ProjectIconSlotProps {
+  project: ProjectRef | null;
+  title: string;
+  size: number;
+}
+
+interface HostIconProps {
+  project: ProjectRef;
+  view: PluginSidebarViewProps;
+}
+
+interface TreeNodeViewProps {
+  node: TreeNode;
+  depth: number;
+  context: SectionContext;
+}
+
+interface ChildrenProps {
+  node: TreeNode;
+  depth: number;
+  collapsed: boolean;
+  context: SectionContext;
+}
+
+interface ProjectTitleInput {
+  projectKey: string | null;
+  context: SectionContext;
+}
+
+interface NodeRowProps {
+  node: TreeNode;
+  expander: Expander | null;
+  context: SectionContext;
+}
+
+interface ExpanderInput {
+  node: TreeNode;
+  collapsed: boolean;
+  toggle(): void;
+}
+
+interface SectionPlacementInput {
+  forest: readonly TreeNode[];
+  projectKeyByWorkspaceRefKey: ReadonlyMap<string, string>;
+  sectionByProjectKey: ReadonlyMap<string, string>;
+}
+
+function useStyles(theme: PluginTheme) {
+  return useMemo(() => {
+    const size = fontSizes(theme);
+    return {
+      projectHeading: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+        marginHorizontal: 8,
+        paddingHorizontal: 8,
+        paddingTop: 16,
+        paddingBottom: 6,
+      },
+      projectTitle: { flex: 1, color: theme.colors.foreground, fontSize: size.base },
+      newWorkspace: { flexDirection: "row" as const, alignItems: "center" as const, gap: 2 },
+      indentedChildren: {
+        marginLeft: 23,
+        paddingLeft: 4,
+        borderLeftWidth: 1,
+        borderLeftColor: theme.colors.border,
+      },
+      flatChildren: { borderLeftWidth: 1, borderLeftColor: theme.colors.border },
+      iconSize: size.sm,
+      projectIconSize: size.base + 4,
+    };
+  }, [theme]);
+}
+
+/** Re-renders on an interval so each row's "5m" stays current. */
+function useNow(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), AGE_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+function savedCollapsedKeys(settings: SettingsState<typeof collapsedGroups.schema>): string[] {
+  if (settings.status !== "ready") {
+    return [];
+  }
+  return settings.values.collapsed;
+}
+
+function useCollapsedGroups(): CollapsedGroups {
+  const settings = useSettings(collapsedGroups);
+  const collapsedKeys = useMemo(() => savedCollapsedKeys(settings), [settings]);
+  const isCollapsed = useCallback((key: string) => collapsedKeys.includes(key), [collapsedKeys]);
+  const toggle = useCallback(
+    (key: string) => {
+      if (settings.status !== "ready") {
+        return;
+      }
+      if (collapsedKeys.includes(key)) {
+        void settings.save(
+          { collapsed: collapsedKeys.filter((collapsedKey) => collapsedKey !== key) },
+          settings.revision,
+        );
+        return;
+      }
+      void settings.save({ collapsed: [...collapsedKeys, key] }, settings.revision);
+    },
+    [settings, collapsedKeys],
+  );
+  return useMemo(() => ({ isCollapsed, toggle }), [isCollapsed, toggle]);
+}
+
+/** Like Paseo's own sidebar, rows mark their host only once workspaces span two or more hosts. */
+function useHostLabelFor(): HostLabelFor {
+  const hosts = useHosts();
+  const workspacesByHost = useWorkspaces({
+    where: isShownInSidebar,
+    groupBy: (workspace) => workspace.hostId,
+  });
+  const spansHosts = workspacesByHost.length >= 2;
+  return useMemo(() => {
+    const labelByHostId = new Map(hosts.map((host) => [host.serverId, host.label]));
+    return (hostId: string) => {
+      if (!spansHosts) {
+        return null;
+      }
+      return labelByHostId.get(hostId) ?? hostId;
+    };
+  }, [hosts, spansHosts]);
+}
+
+function sectionTitleOf(group: Group<ProjectRef>): string {
+  return group.title ?? group.key;
+}
+
+/** Each group sits in its root's project section; an absent root uses its first live member's. */
+// Sections are matched by project id, not name: a renamed project's section title is its custom
+// name, while its workspaces still carry the original one.
+function rootsBySection({
+  forest,
+  projectKeyByWorkspaceRefKey,
+  sectionByProjectKey,
+}: SectionPlacementInput): ReadonlyMap<string, TreeNode[]> {
+  const sectionOfProject = (projectKey: string | null) => {
+    if (projectKey === null) {
+      return null;
+    }
+    return sectionByProjectKey.get(projectKey) ?? null;
+  };
+  const sectionOf = (node: TreeNode): string | null => {
+    if (node.kind === "absent") {
+      const known = sectionOfProject(node.projectKey);
+      if (known !== null) {
+        return known;
+      }
+    }
+    const shown = firstShownWorkspace(node);
+    if (shown === null) {
+      return null;
+    }
+    return sectionOfProject(projectKeyByWorkspaceRefKey.get(shown.key) ?? null);
+  };
+  const placed = forest.flatMap((node): [string, TreeNode][] => {
+    const section = sectionOf(node);
+    if (section === null) {
+      return [];
+    }
+    return [[section, node]];
+  });
+  return new Map(
+    [...new Set(placed.map(([section]) => section))].map((section) => [
+      section,
+      placed.filter(([placedSection]) => placedSection === section).map(([, node]) => node),
+    ]),
+  );
+}
+
+export function WorkspacesView(view: PluginSidebarViewProps) {
+  const now = useNow();
+  const collapsed = useCollapsedGroups();
+  const hostLabelFor = useHostLabelFor();
+  // Host objects change identity on every status update; only the list of online ids matters.
+  const onlineHostKey = useHosts()
+    .filter((host) => host.status === "online")
+    .map((host) => host.serverId)
+    .join("\n");
+  const onlineHostIds = useMemo(() => onlineHostKey.split("\n").filter(Boolean), [onlineHostKey]);
+  // The same project on several hosts shows as one section, as in Paseo's own sidebar.
+  const projectsByName = useProjects({
+    orderBy: "displayName",
+    groupBy: (project) => project.displayName,
+  });
+  // Creators can be in another project, so the forest spans every project; each group is then
+  // placed in its creator's section.
+  const groupsByCreator = useWorkspaces({
+    where: isShownInSidebar,
+    orderBy: "createdAt",
+    groupBy: creatorKey,
+  });
+  const byActivity = useWorkspaces({ where: isShownInSidebar, orderBy: byMostRecentActivity });
+  const workspacesByProject = useWorkspaces({
+    where: isShownInSidebar,
+    groupBy: (workspace) => addressKey(workspace.project),
+  });
+  // Every configured host, so an offline host's archived creators keep their cached titles.
+  const allHostKey = useHosts()
+    .map((host) => host.serverId)
+    .join("\n");
+  const allHostIds = useMemo(() => allHostKey.split("\n").filter(Boolean), [allHostKey]);
+  const lineageByHost = useLineages(allHostIds);
+  const sectionByProjectKey = useMemo(
+    () =>
+      new Map(
+        projectsByName.flatMap((group) =>
+          group.items.map((project): [string, string] => [
+            addressKey(project),
+            sectionTitleOf(group),
+          ]),
+        ),
+      ),
+    [projectsByName],
+  );
+  const roots = useMemo(() => {
+    const forest = buildForest({
+      childrenByCreatorKey: new Map(groupsByCreator.map((group) => [group.key, group.items])),
+      lineageByHost,
+      activityRankByRefKey: new Map(byActivity.map((reference, index) => [reference.key, index])),
+    });
+    return rootsBySection({
+      forest,
+      projectKeyByWorkspaceRefKey: new Map(
+        workspacesByProject.flatMap((group) =>
+          group.items.map((reference): [string, string] => [reference.key, group.key]),
+        ),
+      ),
+      sectionByProjectKey,
+    });
+  }, [groupsByCreator, byActivity, workspacesByProject, sectionByProjectKey, lineageByHost]);
+  const context = useMemo(
+    () => ({ view, now, collapsed, hostLabelFor, sectionByProjectKey }),
+    [view, now, collapsed, hostLabelFor, sectionByProjectKey],
+  );
+  return (
+    <ScrollView>
+      {onlineHostIds.map((hostId) => (
+        <HostFeed key={hostId} hostId={hostId} />
+      ))}
+      {projectsByName.map((projectGroup) => (
+        <ProjectSection
+          key={projectGroup.key}
+          title={sectionTitleOf(projectGroup)}
+          projects={projectGroup.items}
+          roots={roots.get(sectionTitleOf(projectGroup)) ?? []}
+          context={context}
+        />
+      ))}
+    </ScrollView>
+  );
+}
+
+function ProjectSection({ title, projects, roots, context }: ProjectSectionProps) {
+  const collapseKey = `project:${title}`;
+  const isCollapsed = context.collapsed.isCollapsed(collapseKey);
+  const toggle = useCallback(() => context.collapsed.toggle(collapseKey), [context, collapseKey]);
+  const sectionContext = useMemo(
+    () => ({ ...context, sectionProjectKeys: new Set(projects.map(addressKey)) }),
+    [context, projects],
+  );
+  const shownRoots = isCollapsed ? [] : roots;
+  return (
+    <View>
+      <ProjectHeading
+        title={title}
+        projects={projects}
+        collapsed={isCollapsed}
+        toggle={toggle}
+        view={context.view}
+      />
+      {shownRoots.map((node) => (
+        <TreeNodeView key={node.key} node={node} depth={0} context={sectionContext} />
+      ))}
+    </View>
+  );
+}
+
+function ProjectHeading({ title, projects, collapsed, toggle, view }: ProjectHeadingProps) {
+  const styles = useStyles(view.theme);
+  const showHost = projects.length > 1;
+  const [firstProject] = projects;
+  const chevron = collapsed ? "ChevronRight" : "ChevronDown";
+  const action = collapsed ? "Expand" : "Collapse";
+  return (
+    <View style={styles.projectHeading}>
+      <ProjectIconSlot project={firstProject ?? null} title={title} size={styles.projectIconSize} />
+      <Text accessibilityRole="header" numberOfLines={1} style={styles.projectTitle}>
+        {title}
+      </Text>
+      {projects.map((project) => (
+        <NewWorkspaceButton
+          key={project.key}
+          project={project}
+          projectTitle={title}
+          showHost={showHost}
+          view={view}
+        />
+      ))}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${action} ${title}`}
+        hitSlop={6}
+        onPress={toggle}
+      >
+        <Icon name={chevron} size={styles.iconSize + 2} color={view.theme.colors.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+}
+
+function ProjectIconSlot({ project, title, size }: ProjectIconSlotProps) {
+  if (project === null) {
+    return null;
+  }
+  return <ProjectIcon project={project} size={size} displayName={title} />;
+}
+
+/** One "+" per host the project is on; with several, each shows its host's icon. */
+function NewWorkspaceButton({ project, projectTitle, showHost, view }: NewWorkspaceButtonProps) {
+  const styles = useStyles(view.theme);
+  const hostLabel = useHosts().find((host) => host.serverId === project.hostId)?.label ?? null;
+  const openNewWorkspace = useCallback(
+    () => view.navigation.openProject(project),
+    [view.navigation, project],
+  );
+  const where = hostLabel === null ? "" : ` on ${hostLabel}`;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`New workspace in ${projectTitle}${where}`}
+      hitSlop={4}
+      onPress={openNewWorkspace}
+      style={styles.newWorkspace}
+    >
+      <Icon name="Plus" size={styles.iconSize + 2} color={view.theme.colors.foregroundMuted} />
+      {showHost ? <HostIcon project={project} view={view} /> : null}
+    </Pressable>
+  );
+}
+
+function HostIcon({ project, view }: HostIconProps) {
+  const styles = useStyles(view.theme);
+  const rootPath = useProject(project, (snapshot) => snapshot.rootPath);
+  if (rootPath === null) {
+    return null;
+  }
+  return (
+    <Icon
+      name={hostIconName(rootPath)}
+      size={styles.iconSize}
+      color={view.theme.colors.foregroundMuted}
+    />
+  );
+}
+
+function expanderFor({ node, collapsed, toggle }: ExpanderInput): Expander | null {
+  if (node.children.length === 0) {
+    return null;
+  }
+  return { collapsed, count: countDescendants(node), toggle };
+}
+
+function TreeNodeView({ node, depth, context }: TreeNodeViewProps) {
+  const groupKey = `group:${node.key}`;
+  const isCollapsed = context.collapsed.isCollapsed(groupKey);
+  const toggle = useCallback(() => context.collapsed.toggle(groupKey), [context, groupKey]);
+  const expander = useMemo(
+    () => expanderFor({ node, collapsed: isCollapsed, toggle }),
+    [node, isCollapsed, toggle],
+  );
+  return (
+    <View>
+      <NodeRow node={node} expander={expander} context={context} />
+      <Children node={node} depth={depth} collapsed={isCollapsed} context={context} />
+    </View>
+  );
+}
+
+function Children({ node, depth, collapsed, context }: ChildrenProps) {
+  const styles = useStyles(context.view.theme);
+  if (collapsed || node.children.length === 0) {
+    return null;
+  }
+  const style = depth < MAX_INDENTED_DEPTH ? styles.indentedChildren : styles.flatChildren;
+  return (
+    <View style={style}>
+      {node.children.map((child) => (
+        <TreeNodeView key={child.key} node={child} depth={depth + 1} context={context} />
+      ))}
+    </View>
+  );
+}
+
+/** The name of an absent creator's project when it isn't this section's project. */
+function projectTitleOutsideSection({ projectKey, context }: ProjectTitleInput): string | null {
+  if (projectKey === null || context.sectionProjectKeys.has(projectKey)) {
+    return null;
+  }
+  return context.sectionByProjectKey.get(projectKey) ?? null;
+}
+
+function NodeRow({ node, expander, context }: NodeRowProps) {
+  if (node.kind === "absent") {
+    return (
+      <AbsentRow
+        title={node.title}
+        archived={node.archived}
+        otherProject={projectTitleOutsideSection({ projectKey: node.projectKey, context })}
+        view={context.view}
+        expander={expander}
+      />
+    );
+  }
+  return (
+    <WorkspaceRow
+      reference={node.reference}
+      view={context.view}
+      now={context.now}
+      hostLabelFor={context.hostLabelFor}
+      sectionProjectKeys={context.sectionProjectKeys}
+      expander={expander}
+    />
+  );
+}
