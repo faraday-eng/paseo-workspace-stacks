@@ -1,14 +1,10 @@
-import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import type { WorkspaceRef } from "@getpaseo/plugin/client";
 import type { LineageById } from "./host-feed";
 
-/** The group key of workspaces nobody created. */
-export const NO_CREATOR = "no-creator";
-
 /**
- * A workspace in the tree. "workspace" is shown in the sidebar. "absent" is a creator the sidebar
- * doesn't show: archived, or live but hidden (background or being archived), known from the host
- * feed. It exists only because live workspaces hang under it.
+ * A workspace in the tree. "workspace" is shown in the sidebar. "absent" is a group head the
+ * sidebar doesn't show: archived, or live but hidden (background or being archived), known from the
+ * host feed. It exists only because shown workspaces hang under it.
  */
 export type TreeNode =
   | { kind: "workspace"; key: string; reference: WorkspaceRef; children: readonly TreeNode[] }
@@ -22,23 +18,72 @@ export type TreeNode =
       children: readonly TreeNode[];
     };
 
+/** What the sidebar knows about a shown workspace. Parent keys are address keys on its host. */
+export interface ShownWorkspace {
+  reference: WorkspaceRef;
+  /** The workspace it was pulled into with `groupUnder` metadata. */
+  pulledUnderKey: string | null;
+  /** The workspace whose agent created it, as recorded by Paseo. */
+  createdByKey: string | null;
+  createdAt: number | null;
+}
+
 interface Address {
   hostId: string;
   id: string;
 }
 
+interface SameHostInput {
+  key: string;
+  id: string | null;
+}
+
 interface BuildForestInput {
-  /** Every visible workspace, on every host and project, grouped by `creatorKey`. */
-  childrenByCreatorKey: ReadonlyMap<string, readonly WorkspaceRef[]>;
+  /** Every shown workspace, on every host and project. */
+  shown: readonly ShownWorkspace[];
   lineageByHost: ReadonlyMap<string, LineageById>;
-  /** Position of each visible workspace's ref key, most recently active first. */
+  /** Position of each shown workspace's ref key, most recently active first. */
   activityRankByRefKey: ReadonlyMap<string, number>;
 }
 
-interface ArchivedChainInput {
-  missingKeys: readonly string[];
-  isVisible: (key: string) => boolean;
-  rememberedCreatorKey: (key: string) => string | null;
+/** A workspace's link to the workspace it sits under. A pull-in outranks a recorded creator. */
+interface ParentLink {
+  parentKey: string | null;
+  kind: "pulledIn" | "created" | "none";
+  /** The recorded creator, which a cut pull-in falls back to. */
+  createdByKey: string | null;
+  /** Whether the sidebar shows this workspace; an absent one's pull-in is cut first. */
+  shown: boolean;
+}
+
+interface LinkSource {
+  pulledUnderKey: string | null;
+  createdByKey: string | null;
+  shown: boolean;
+}
+
+interface ClosureInput {
+  frontier: readonly string[];
+  known: ReadonlySet<string>;
+  parentsOf: (key: string) => readonly (string | null)[];
+}
+
+interface CycleSearchInput {
+  start: string;
+  links: ReadonlyMap<string, ParentLink>;
+  path: readonly string[];
+}
+
+interface BreakLoopsInput {
+  links: ReadonlyMap<string, ParentLink>;
+  createdAtOf: (key: string) => number;
+}
+
+interface CutChoiceInput {
+  first: string;
+  rest: readonly string[];
+  links: ReadonlyMap<string, ParentLink>;
+  createdAtOf: (key: string) => number;
 }
 
 interface RankInput {
@@ -59,29 +104,118 @@ function parseAddressKey(key: string): Address | null {
   return { hostId: key.slice(0, separator), id: key.slice(separator + 1) };
 }
 
-/** groupBy for the forest query: the workspace that created this one, or NO_CREATOR. */
-export function creatorKey(workspace: PluginWorkspaceSnapshot): string {
-  if (workspace.parentWorkspace === null) {
-    return NO_CREATOR;
+function linkFrom({ pulledUnderKey, createdByKey, shown }: LinkSource): ParentLink {
+  if (pulledUnderKey !== null) {
+    return { parentKey: pulledUnderKey, kind: "pulledIn", createdByKey, shown };
   }
-  return addressKey(workspace.parentWorkspace);
+  return createdLink({ createdByKey, shown });
+}
+
+function createdLink({ createdByKey, shown }: Omit<LinkSource, "pulledUnderKey">): ParentLink {
+  if (createdByKey === null) {
+    return { parentKey: null, kind: "none", createdByKey, shown };
+  }
+  return { parentKey: createdByKey, kind: "created", createdByKey, shown };
+}
+
+/** A cut pull-in falls back to the recorded creator; a cut creator link leaves a group head. */
+function afterCut(link: ParentLink): ParentLink {
+  if (link.kind === "pulledIn") {
+    return createdLink(link);
+  }
+  return { ...link, parentKey: null, kind: "none" };
+}
+
+// Lower is cut first: a recorded creator, then a hidden or archived workspace's pull-in (which the
+// tool and picker can't see), then a shown workspace's pull-in.
+function cutRank(link: ParentLink | undefined): number {
+  if (link === undefined || link.kind !== "pulledIn") {
+    return 0;
+  }
+  return link.shown ? 2 : 1;
+}
+
+/** Every workspace reachable from `frontier` through `parentsOf`. */
+function collectAncestry({ frontier, known, parentsOf }: ClosureInput): ReadonlySet<string> {
+  const next = frontier
+    .flatMap(parentsOf)
+    .filter((parentKey): parentKey is string => parentKey !== null && !known.has(parentKey));
+  const unique = [...new Set(next)];
+  if (unique.length === 0) {
+    return known;
+  }
+  return collectAncestry({ frontier: unique, known: new Set([...known, ...unique]), parentsOf });
+}
+
+/** The first loop reached by walking up from `start`, or null. */
+function cycleFrom({ start, links, path }: CycleSearchInput): string[] | null {
+  const seenAt = path.indexOf(start);
+  if (seenAt !== -1) {
+    return path.slice(seenAt);
+  }
+  const parentKey = links.get(start)?.parentKey ?? null;
+  if (parentKey === null) {
+    return null;
+  }
+  return cycleFrom({ start: parentKey, links, path: [...path, start] });
 }
 
 /**
- * Nests each visible workspace under the workspace that created it, at any depth and across
- * projects. Creators are on the same host as what they created. A creator the sidebar doesn't
- * show still heads its group, along with its own creator when the host feed remembers it.
- * Children are in creation order; groups are ordered by their most recently active member.
+ * Which link of a loop to cut, in a fixed order that doesn't depend on activity: a recorded
+ * creator before a pull-in, so the pull-in a user or agent asked for wins; among equals, the
+ * oldest workspace's link, so the oldest becomes the group head.
+ */
+function linkToCut({ first, rest, links, createdAtOf }: CutChoiceInput): string {
+  const order = (key: string) => [cutRank(links.get(key)), createdAtOf(key)] as const;
+  return rest.reduce((chosen, key) => {
+    const [chosenRank, chosenCreatedAt] = order(chosen);
+    const [rank, createdAt] = order(key);
+    if (rank !== chosenRank) {
+      return rank < chosenRank ? key : chosen;
+    }
+    if (createdAt !== chosenCreatedAt) {
+      return createdAt < chosenCreatedAt ? key : chosen;
+    }
+    return key.localeCompare(chosen) < 0 ? key : chosen;
+  }, first);
+}
+
+/** Cuts one link per loop until none are left. */
+function breakLoops({ links, createdAtOf }: BreakLoopsInput): ReadonlyMap<string, ParentLink> {
+  const cycle = [...links.keys()]
+    .map((start) => cycleFrom({ start, links, path: [] }))
+    .find((found) => found !== null);
+  const [first, ...rest] = cycle ?? [];
+  if (first === undefined) {
+    return links;
+  }
+  const cut = linkToCut({ first, rest, links, createdAtOf });
+  const cutLink = links.get(cut);
+  if (cutLink === undefined) {
+    return links;
+  }
+  // Each cut moves a link from pull-in to creator or from creator to none, so this ends.
+  return breakLoops({ links: new Map(links).set(cut, afterCut(cutLink)), createdAtOf });
+}
+
+/**
+ * Nests each shown workspace under the workspace it was pulled into, else the one that created
+ * it, at any depth and across projects; links stay on one host. Parents are resolved for every
+ * workspace before the tree is built, so loops are cut once, deterministically. A parent the
+ * sidebar doesn't show still heads its group. Children are in creation order; groups are ordered
+ * by their most recently active member.
  */
 export function buildForest({
-  childrenByCreatorKey,
+  shown,
   lineageByHost,
   activityRankByRefKey,
 }: BuildForestInput): TreeNode[] {
-  const visibleKeys = new Set(
-    [...childrenByCreatorKey.values()].flat().map((reference) => addressKey(reference)),
+  const shownByKey = new Map(
+    shown.map((workspace): [string, ShownWorkspace] => [
+      addressKey(workspace.reference),
+      workspace,
+    ]),
   );
-  const isVisible = (key: string) => visibleKeys.has(key);
   const lineageOf = (key: string) => {
     const address = parseAddressKey(key);
     if (address === null) {
@@ -89,76 +223,73 @@ export function buildForest({
     }
     return lineageByHost.get(address.hostId)?.get(address.id) ?? null;
   };
-  const rememberedCreatorKey = (key: string): string | null => {
+  // Links never cross hosts, so a remembered id resolves on the same host as `key`.
+  const onSameHost = ({ key, id }: SameHostInput) => {
     const address = parseAddressKey(key);
-    const parentId = lineageOf(key)?.parentId ?? null;
-    if (address === null || parentId === null) {
+    if (address === null || id === null) {
       return null;
     }
-    return addressKey({ hostId: address.hostId, id: parentId });
+    return addressKey({ hostId: address.hostId, id });
   };
-  const projectKeyOf = (key: string): string | null => {
-    const address = parseAddressKey(key);
-    const projectId = lineageOf(key)?.projectId ?? null;
-    if (address === null || projectId === null) {
-      return null;
+  const linkOf = (key: string): ParentLink => {
+    const visible = shownByKey.get(key);
+    if (visible !== undefined) {
+      return linkFrom({ ...visible, shown: true });
     }
-    return addressKey({ hostId: address.hostId, id: projectId });
+    const lineage = lineageOf(key);
+    return linkFrom({
+      pulledUnderKey: onSameHost({ key, id: lineage?.groupUnder ?? null }),
+      createdByKey: onSameHost({ key, id: lineage?.createdById ?? null }),
+      shown: false,
+    });
   };
-  // Creation time orders siblings; ties and unknowns keep the query's creation order.
-  const createdAtOf = (key: string) => lineageOf(key)?.createdAt ?? Number.POSITIVE_INFINITY;
+  const createdAtOf = (key: string) =>
+    shownByKey.get(key)?.createdAt ?? lineageOf(key)?.createdAt ?? Number.POSITIVE_INFINITY;
 
-  const absentKeys = collectAbsentCreators({
-    missingKeys: [...childrenByCreatorKey.keys()].filter(
-      (key) => key !== NO_CREATOR && !isVisible(key),
-    ),
-    isVisible,
-    rememberedCreatorKey,
+  // Candidates follow both links, because a cut pull-in falls back to the creator.
+  const candidateKeys = collectAncestry({
+    frontier: [...shownByKey.keys()],
+    known: new Set(shownByKey.keys()),
+    parentsOf: (key) => {
+      const link = linkOf(key);
+      return [link.parentKey, link.createdByKey];
+    },
   });
+  const links = breakLoops({
+    links: new Map([...candidateKeys].map((key): [string, ParentLink] => [key, linkOf(key)])),
+    createdAtOf,
+  });
+  // Only ancestors along the resolved links appear, so an unused archived creator isn't an empty row.
+  const keys = collectAncestry({
+    frontier: [...shownByKey.keys()],
+    known: new Set(shownByKey.keys()),
+    parentsOf: (key) => [links.get(key)?.parentKey ?? null],
+  });
+  const childKeysOf = (key: string | null) =>
+    [...keys]
+      .filter((child) => (links.get(child)?.parentKey ?? null) === key)
+      .sort((left, right) => createdAtOf(left) - createdAtOf(right));
 
-  const childrenOf = (key: string): TreeNode[] =>
-    [
-      ...(childrenByCreatorKey.get(key) ?? []).map(workspaceNode),
-      ...absentKeys.filter((absent) => rememberedCreatorKey(absent) === key).map(absentNode),
-    ].sort((left, right) => createdAtOf(left.key) - createdAtOf(right.key));
-  function workspaceNode(reference: WorkspaceRef): TreeNode {
-    const key = addressKey(reference);
-    return { kind: "workspace", key, reference, children: childrenOf(key) };
-  }
-  function absentNode(key: string): TreeNode {
+  const nodeOf = (key: string): TreeNode => {
+    const children = childKeysOf(key).map(nodeOf);
+    const visible = shownByKey.get(key);
+    if (visible !== undefined) {
+      return { kind: "workspace", key, reference: visible.reference, children };
+    }
     const lineage = lineageOf(key);
     return {
       kind: "absent",
       key,
       title: lineage?.title ?? null,
       archived: lineage?.live !== true,
-      projectKey: projectKeyOf(key),
-      children: childrenOf(key),
+      projectKey: onSameHost({ key, id: lineage?.projectId ?? null }),
+      children,
     };
-  }
-
-  const roots = [
-    ...(childrenByCreatorKey.get(NO_CREATOR) ?? []).map(workspaceNode),
-    ...absentKeys.filter((key) => rememberedCreatorKey(key) === null).map(absentNode),
-  ];
-  const rankOf = (node: TreeNode) => mostRecentRank({ node, activityRankByRefKey });
-  return roots.sort((left, right) => rankOf(left) - rankOf(right));
-}
-
-/** The missing creators, plus their own remembered creators that are also not visible. */
-function collectAbsentCreators({
-  missingKeys,
-  isVisible,
-  rememberedCreatorKey,
-}: ArchivedChainInput): string[] {
-  const absentChain = (key: string): string[] => {
-    const creator = rememberedCreatorKey(key);
-    if (creator === null || isVisible(creator)) {
-      return [key];
-    }
-    return [key, ...absentChain(creator)];
   };
-  return [...new Set(missingKeys.flatMap(absentChain))];
+  const rankOf = (node: TreeNode) => mostRecentRank({ node, activityRankByRefKey });
+  return childKeysOf(null)
+    .map(nodeOf)
+    .sort((left, right) => rankOf(left) - rankOf(right));
 }
 
 function mostRecentRank({ node, activityRankByRefKey }: RankInput): number {

@@ -3,12 +3,14 @@
   "private": true,
   "version": "0.0.0",
   "files": [
-    "paseo-plugin.json",
-    "OVERVIEW.md",
     "OVERVIEW.*.md",
+    "OVERVIEW.md",
+    "client/",
     "index.client.ts",
     "index.client.tsx",
-    "client/",
+    "index.server.ts",
+    "paseo-plugin.json",
+    "server/",
     "shared/"
   ],
   "scripts": {

@@ -6,6 +6,10 @@ When an agent creates a workspace with Paseo's create_workspace tool, Paseo reco
 
 Workspaces created from the Paseo CLI with the agent environment removed, or by hand, have no recorded creator and appear as plain rows.
 
+## Pulling a session into a group
+
+Any workspace can be filed under another workspace on the same host, overriding its recorded creator. Hover a row and choose Move under… (it is always shown on devices with a touchscreen, and when focused from the keyboard), or ask an agent: the plugin gives every agent an add_to_group tool that files a workspace under the agent's own workspace, or under one it names. Choosing Default placement, or calling the tool with null, undoes it: the workspace goes back under the session that created it, or stands alone. A pull-in always wins over the recorded creator. Pull-ins that would form a loop are refused. Two moves made at the same moment, or a loop through an archived workspace, can still form one; the view then breaks it the same way every time, keeping pull-ins over recorded creators and live workspaces' pull-ins over archived ones. The choice is stored in the workspace's metadata under workspaceStacks.groupUnder.
+
 ## What each row shows
 
 Each row shows the workspace's status dot, title and age, its pull request number and state with a link to it, and failed or running checks. When workspaces span more than one host, each row shows a host icon. A project with workspaces on several hosts shows as one section, matched by project name, with a new-workspace button per host. Text follows the Appearance text sizes.

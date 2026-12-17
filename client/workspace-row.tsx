@@ -8,7 +8,7 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   Pressable,
   Text,
@@ -19,6 +19,7 @@ import {
 import { formatAge, lastActivityAt } from "./activity";
 import { fontSizes, hostIconName, rowFills, SpinningIcon, StatusDot } from "./glyphs";
 import { addressKey } from "./tree";
+import { controlsCanWaitForHover, isKeyboardFocus } from "./web";
 import { usePullRequest, type PullRequestState, type PullRequestSummary } from "./host-feed";
 
 type ThemeColor = keyof PluginTheme["colors"];
@@ -60,6 +61,7 @@ interface WorkspaceRowProps {
   /** Address keys of the section's projects; a workspace from another project is tagged. */
   sectionProjectKeys: ReadonlySet<string>;
   expander: Expander | null;
+  startMove(reference: WorkspaceRef): void;
 }
 
 interface AbsentRowProps {
@@ -110,6 +112,13 @@ interface PullRequestSlotProps {
 interface RowActionsInput {
   pullRequest: PullRequestSummary | null;
   expander: Expander | null;
+  canMove: boolean;
+}
+
+interface MoveButtonProps {
+  visible: boolean;
+  open(): void;
+  theme: PluginTheme;
 }
 
 interface ExpanderButtonProps {
@@ -200,23 +209,70 @@ export function useRowStyles(theme: PluginTheme) {
 
 const OPEN_PULL_REQUEST_ACTION = "openPullRequest";
 const TOGGLE_GROUP_ACTION = "toggleGroup";
+const MOVE_UNDER_ACTION = "moveUnder";
+
+interface HoverPart {
+  onHoverIn(): void;
+  onHoverOut(): void;
+}
+
+interface RowHover {
+  hovered: boolean;
+  part(name: string): HoverPart;
+}
+
+/**
+ * React Native Web ends a row's hover when the pointer moves onto a button inside it. Each
+ * pressable in the row reports its own hover, and the row counts as hovered while any of them is,
+ * whatever order the enter and leave events arrive in.
+ */
+function useRowHover(): RowHover {
+  const [hoveredParts, setHoveredParts] = useState<ReadonlySet<string>>(new Set());
+  const part = useCallback(
+    (name: string): HoverPart => ({
+      onHoverIn: () => setHoveredParts((previous) => new Set([...previous, name])),
+      onHoverOut: () =>
+        setHoveredParts((previous) => new Set([...previous].filter((other) => other !== name))),
+    }),
+    [],
+  );
+  return useMemo(() => ({ hovered: hoveredParts.size > 0, part }), [hoveredParts, part]);
+}
+
+// Holds only the stable `part` factory, so an inner button's effect doesn't rerun on every hover.
+const RowHoverContext = createContext<RowHover["part"] | null>(null);
+
+const noHover: HoverPart = { onHoverIn: () => {}, onHoverOut: () => {} };
+
+/**
+ * Hover handlers for a pressable inside a row; outside a row they do nothing. A part that unmounts
+ * while hovered, such as a chevron whose last child was archived, gets no leave event, so it is
+ * removed when it unmounts.
+ */
+function useHoverPart(name: string): HoverPart {
+  const part = useContext(RowHoverContext);
+  const handlers = useMemo(() => part?.(name) ?? noHover, [part, name]);
+  useEffect(() => handlers.onHoverOut, [handlers]);
+  return handlers;
+}
 
 // The row groups its children for screen readers, so the nested link and chevron are also
 // offered as actions on the row.
-function rowAccessibilityActions({ pullRequest, expander }: RowActionsInput) {
+function rowAccessibilityActions({ pullRequest, expander, canMove }: RowActionsInput) {
   const actions = [
     pullRequest && {
       name: OPEN_PULL_REQUEST_ACTION,
       label: `Open pull request ${pullRequest.number}`,
     },
     expander && { name: TOGGLE_GROUP_ACTION, label: expanderLabel(expander) },
+    canMove ? { name: MOVE_UNDER_ACTION, label: "Move under…" } : null,
   ];
   return actions.filter((action) => action !== null);
 }
 
 function expanderLabel(expander: Expander): string {
   const action = expander.collapsed ? "Show" : "Hide";
-  return `${action} ${expander.count} created sessions`;
+  return `${action} ${expander.count} grouped sessions`;
 }
 
 function pullRequestDescription(pullRequest: PullRequestSummary | null): string | null {
@@ -258,14 +314,15 @@ export function WorkspaceRow({
   hostLabelFor,
   sectionProjectKeys,
   expander,
+  startMove,
 }: WorkspaceRowProps) {
   const styles = useRowStyles(view.theme);
   const workspace = useWorkspace(reference);
   const pullRequest = usePullRequest(reference);
   const openPullRequest = useOpenPullRequest();
-  const [isHovered, setIsHovered] = useState(false);
-  const hoverIn = useCallback(() => setIsHovered(true), []);
-  const hoverOut = useCallback(() => setIsHovered(false), []);
+  const hover = useRowHover();
+  const rowHover = hover.part("row");
+  const startMoving = useCallback(() => startMove(reference), [startMove, reference]);
   const open = useCallback(
     () => view.navigation.openWorkspace(reference),
     [view.navigation, reference],
@@ -285,44 +342,55 @@ export function WorkspaceRow({
     }
     if (event.nativeEvent.actionName === TOGGLE_GROUP_ACTION && expander !== null) {
       expander.toggle();
+      return;
+    }
+    if (event.nativeEvent.actionName === MOVE_UNDER_ACTION) {
+      startMoving();
     }
   };
   const otherProject = projectOutsideSection({ project: workspace.project, sectionProjectKeys });
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`Open ${accessibilityLabel}`}
-      accessibilityActions={rowAccessibilityActions({ pullRequest, expander })}
-      onAccessibilityAction={runAccessibilityAction}
-      onPress={open}
-      onHoverIn={hoverIn}
-      onHoverOut={hoverOut}
-      style={({ pressed }) => [
-        styles.row,
-        isHovered && styles.hoveredRow,
-        (isActive || pressed) && styles.activeRow,
-      ]}
-    >
-      <View style={styles.dotColumn}>
-        <StatusDot indicator={workspace.indicator} theme={view.theme} />
-      </View>
-      <View style={styles.body}>
-        <View style={styles.titleLine}>
-          <Text numberOfLines={1} style={styles.title}>
-            {title}
-          </Text>
-          <ExpanderSlot expander={expander} theme={view.theme} />
-          <Age workspace={workspace} now={now} theme={view.theme} />
+    <RowHoverContext.Provider value={hover.part}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Open ${accessibilityLabel}`}
+        accessibilityActions={rowAccessibilityActions({ pullRequest, expander, canMove: true })}
+        onAccessibilityAction={runAccessibilityAction}
+        onPress={open}
+        onHoverIn={rowHover.onHoverIn}
+        onHoverOut={rowHover.onHoverOut}
+        style={({ pressed }) => [
+          styles.row,
+          hover.hovered && styles.hoveredRow,
+          (isActive || pressed) && styles.activeRow,
+        ]}
+      >
+        <View style={styles.dotColumn}>
+          <StatusDot indicator={workspace.indicator} theme={view.theme} />
         </View>
-        <MetaLine
-          workspace={workspace}
-          pullRequest={pullRequest}
-          hostLabel={hostLabelFor(workspace.hostId)}
-          otherProject={otherProject}
-          theme={view.theme}
-        />
-      </View>
-    </Pressable>
+        <View style={styles.body}>
+          <View style={styles.titleLine}>
+            <Text numberOfLines={1} style={styles.title}>
+              {title}
+            </Text>
+            <MoveButton
+              visible={hover.hovered || !controlsCanWaitForHover()}
+              open={startMoving}
+              theme={view.theme}
+            />
+            <ExpanderSlot expander={expander} theme={view.theme} />
+            <Age workspace={workspace} now={now} theme={view.theme} />
+          </View>
+          <MetaLine
+            workspace={workspace}
+            pullRequest={pullRequest}
+            hostLabel={hostLabelFor(workspace.hostId)}
+            otherProject={otherProject}
+            theme={view.theme}
+          />
+        </View>
+      </Pressable>
+    </RowHoverContext.Provider>
   );
 }
 
@@ -360,7 +428,11 @@ export function AbsentRow({ title, archived, otherProject, view, expander }: Abs
       style={styles.row}
       accessible
       accessibilityLabel={`${label}, ${state}`}
-      accessibilityActions={rowAccessibilityActions({ pullRequest: null, expander })}
+      accessibilityActions={rowAccessibilityActions({
+        pullRequest: null,
+        expander,
+        canMove: false,
+      })}
       onAccessibilityAction={runAccessibilityAction}
     >
       <View style={styles.dotColumn} />
@@ -377,8 +449,50 @@ export function AbsentRow({ title, archived, otherProject, view, expander }: Abs
   );
 }
 
+function MoveButton({ visible, open, theme }: MoveButtonProps) {
+  const styles = useRowStyles(theme);
+  const hover = useHoverPart("move");
+  // Keyboard focus counts as hover, so a focused button is visible.
+  const focus = useHoverPart("moveFocus");
+  // A mouse click also focuses the button; only keyboard focus should keep it shown.
+  const showOnKeyboardFocus = useCallback(
+    (event: unknown) => {
+      if (isKeyboardFocus(event)) {
+        focus.onHoverIn();
+      }
+    },
+    [focus],
+  );
+  const press = useCallback(
+    (event: GestureResponderEvent) => {
+      event.stopPropagation();
+      open();
+    },
+    [open],
+  );
+  // Always mounted, only transparent while hidden: unmounting it when the row's hover ends would
+  // remove it in the moment the pointer moves onto it. Mounted, it is also reachable by keyboard.
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Move under…"
+      hitSlop={6}
+      onPressIn={stopRowPress}
+      onPress={press}
+      onHoverIn={hover.onHoverIn}
+      onHoverOut={hover.onHoverOut}
+      onFocus={showOnKeyboardFocus}
+      onBlur={focus.onHoverOut}
+      style={[styles.expander, { opacity: visible ? 1 : 0 }]}
+    >
+      <Icon name="FolderInput" size={styles.iconSize + 2} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+}
+
 function ExpanderButton({ expander, theme }: ExpanderButtonProps) {
   const styles = useRowStyles(theme);
+  const hover = useHoverPart("expander");
   const toggle = useCallback(
     (event: GestureResponderEvent) => {
       event.stopPropagation();
@@ -394,6 +508,8 @@ function ExpanderButton({ expander, theme }: ExpanderButtonProps) {
       hitSlop={6}
       onPressIn={stopRowPress}
       onPress={toggle}
+      onHoverIn={hover.onHoverIn}
+      onHoverOut={hover.onHoverOut}
       style={styles.expander}
     >
       <Text style={styles.expanderText}>{expander.count}</Text>
@@ -502,6 +618,7 @@ function pullRequestColor(pullRequest: PullRequestSummary): ThemeColor {
 function PullRequestItem({ pullRequest, theme }: PullRequestItemProps) {
   const styles = useRowStyles(theme);
   const open = useOpenPullRequest();
+  const hover = useHoverPart("pullRequest");
   const openPullRequest = useCallback(
     (event: GestureResponderEvent) => {
       event.stopPropagation();
@@ -516,6 +633,8 @@ function PullRequestItem({ pullRequest, theme }: PullRequestItemProps) {
       hitSlop={4}
       onPressIn={stopRowPress}
       onPress={openPullRequest}
+      onHoverIn={hover.onHoverIn}
+      onHoverOut={hover.onHoverOut}
       style={styles.metaItem}
     >
       <PullRequestGlyph pullRequest={pullRequest} theme={theme} />

@@ -1,4 +1,4 @@
-import type { PluginTheme } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useHosts,
   useProject,
@@ -9,11 +9,14 @@ import {
   type PluginSidebarViewProps,
   type ProjectRef,
   type SettingsState,
+  type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { collapsedGroups } from "../shared/collapsed-groups";
+import { groupUnderOf } from "../shared/group-under";
+import { MoveUnderModal, type MoveSession } from "./move-under";
 import { byMostRecentActivity, isShownInSidebar } from "./activity";
 import { fontSizes, hostIconName } from "./glyphs";
 import { HostFeed, useLineages } from "./host-feed";
@@ -21,7 +24,7 @@ import {
   addressKey,
   buildForest,
   countDescendants,
-  creatorKey,
+  type ShownWorkspace,
   firstShownWorkspace,
   type TreeNode,
 } from "./tree";
@@ -43,6 +46,7 @@ interface ViewContext {
   hostLabelFor: HostLabelFor;
   /** Section title of each project, by project address key. */
   sectionByProjectKey: ReadonlyMap<string, string>;
+  startMove(reference: WorkspaceRef): void;
 }
 
 interface SectionContext extends ViewContext {
@@ -252,6 +256,66 @@ function rootsBySection({
   );
 }
 
+const NONE = "none";
+
+function pullInGroupKey(workspace: PluginWorkspaceSnapshot): string {
+  const id = groupUnderOf(workspace.metadata);
+  if (id === null) {
+    return NONE;
+  }
+  return addressKey({ hostId: workspace.hostId, id });
+}
+
+function creatorGroupKey(workspace: PluginWorkspaceSnapshot): string {
+  if (workspace.parentWorkspace === null) {
+    return NONE;
+  }
+  return addressKey(workspace.parentWorkspace);
+}
+
+function knownGroupKey(key: string): string | null {
+  if (key === NONE) {
+    return null;
+  }
+  return key;
+}
+
+/**
+ * Each shown workspace with its pull-in, recorded creator and creation time. The SDK hands out
+ * refs, not snapshots, so each field comes from a query grouped by that field.
+ */
+function useShownWorkspaces(): ShownWorkspace[] {
+  const all = useWorkspaces({ where: isShownInSidebar, orderBy: "createdAt" });
+  const byPullIn = useWorkspaces({ where: isShownInSidebar, groupBy: pullInGroupKey });
+  const byCreator = useWorkspaces({ where: isShownInSidebar, groupBy: creatorGroupKey });
+  const byCreatedAt = useWorkspaces({
+    where: isShownInSidebar,
+    groupBy: (workspace) => workspace.createdAt ?? NONE,
+  });
+  return useMemo(() => {
+    const groupKeyByRefKey = (groups: readonly Group<WorkspaceRef>[]) =>
+      new Map(
+        groups.flatMap((group) =>
+          group.items.map((reference): [string, string] => [reference.key, group.key]),
+        ),
+      );
+    const pullIns = groupKeyByRefKey(byPullIn);
+    const creators = groupKeyByRefKey(byCreator);
+    const createdAts = groupKeyByRefKey(byCreatedAt);
+    const known = (value: string | undefined) => knownGroupKey(value ?? NONE);
+    return all.map((reference) => {
+      const createdAt = known(createdAts.get(reference.key));
+      const parsed = createdAt === null ? Number.NaN : Date.parse(createdAt);
+      return {
+        reference,
+        pulledUnderKey: known(pullIns.get(reference.key)),
+        createdByKey: known(creators.get(reference.key)),
+        createdAt: Number.isFinite(parsed) ? parsed : null,
+      };
+    });
+  }, [all, byPullIn, byCreator, byCreatedAt]);
+}
+
 export function WorkspacesView(view: PluginSidebarViewProps) {
   const now = useNow();
   const collapsed = useCollapsedGroups();
@@ -269,11 +333,7 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
   });
   // Creators can be in another project, so the forest spans every project; each group is then
   // placed in its creator's section.
-  const groupsByCreator = useWorkspaces({
-    where: isShownInSidebar,
-    orderBy: "createdAt",
-    groupBy: creatorKey,
-  });
+  const shown = useShownWorkspaces();
   const byActivity = useWorkspaces({ where: isShownInSidebar, orderBy: byMostRecentActivity });
   const workspacesByProject = useWorkspaces({
     where: isShownInSidebar,
@@ -299,7 +359,7 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
   );
   const roots = useMemo(() => {
     const forest = buildForest({
-      childrenByCreatorKey: new Map(groupsByCreator.map((group) => [group.key, group.items])),
+      shown,
       lineageByHost,
       activityRankByRefKey: new Map(byActivity.map((reference, index) => [reference.key, index])),
     });
@@ -312,13 +372,35 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
       ),
       sectionByProjectKey,
     });
-  }, [groupsByCreator, byActivity, workspacesByProject, sectionByProjectKey, lineageByHost]);
+  }, [shown, byActivity, workspacesByProject, sectionByProjectKey, lineageByHost]);
+  // Each opening of the picker gets its own id, so a move that lands after the picker was closed
+  // and reopened, even for the same workspace, doesn't close the new one.
+  const [moving, setMoving] = useState<MoveSession | null>(null);
+  const lastMoveId = useRef(0);
+  const startMove = useCallback((reference: WorkspaceRef) => {
+    lastMoveId.current += 1;
+    setMoving({ reference, id: lastMoveId.current });
+  }, []);
+  const finishMove = useCallback((sessionId: number) => {
+    setMoving((current) => (current?.id === sessionId ? null : current));
+  }, []);
+  const stopMoving = useCallback((open: boolean) => {
+    if (!open) {
+      setMoving(null);
+    }
+  }, []);
   const context = useMemo(
-    () => ({ view, now, collapsed, hostLabelFor, sectionByProjectKey }),
-    [view, now, collapsed, hostLabelFor, sectionByProjectKey],
+    () => ({ view, now, collapsed, hostLabelFor, sectionByProjectKey, startMove }),
+    [view, now, collapsed, hostLabelFor, sectionByProjectKey, startMove],
   );
   return (
     <ScrollView>
+      <MoveUnderModal
+        moving={moving}
+        onOpenChange={stopMoving}
+        onMoved={finishMove}
+        theme={view.theme}
+      />
       {onlineHostIds.map((hostId) => (
         <HostFeed key={hostId} hostId={hostId} />
       ))}
@@ -504,6 +586,7 @@ function NodeRow({ node, expander, context }: NodeRowProps) {
       hostLabelFor={context.hostLabelFor}
       sectionProjectKeys={context.sectionProjectKeys}
       expander={expander}
+      startMove={context.startMove}
     />
   );
 }

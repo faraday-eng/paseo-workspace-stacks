@@ -7,6 +7,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
+import { groupUnderOf } from "../shared/group-under";
 
 type PaseoClient = ReturnType<typeof getPaseoClient>;
 type WorkspaceDescriptor = NonNullable<
@@ -29,7 +30,10 @@ export interface PullRequestSummary {
 /** What the feed remembers about a workspace, kept after it is archived. */
 export interface LineageEntry {
   title: string;
-  parentId: string | null;
+  /** The workspace it was pulled into with `groupUnder` metadata. */
+  groupUnder: string | null;
+  /** The workspace whose agent created it, as recorded by Paseo. */
+  createdById: string | null;
   projectId: string;
   createdAt: number | null;
   /** False once the host stops listing it, which means it was archived. */
@@ -164,7 +168,8 @@ function parseTimestamp(value: string | null | undefined): number | null {
 function lineageEntry(workspace: WorkspaceDescriptor): LineageEntry {
   return {
     title: workspace.title ?? workspace.name,
-    parentId: workspace.parentWorkspaceId ?? null,
+    groupUnder: groupUnderOf(workspace.metadata),
+    createdById: workspace.parentWorkspaceId ?? null,
     projectId: workspace.projectId,
     createdAt: parseTimestamp(workspace.createdAt),
     live: true,

@@ -5,7 +5,7 @@ export default function contribute(client: PluginClientContext) {
   return client.addSidebarView({
     id: "stacks",
     title: "Workspaces by creator",
-    description: "Nests each workspace under the session that created it.",
+    description: "Nests each workspace under the session that created it or pulled it in.",
     Component: WorkspacesView,
   });
 }
