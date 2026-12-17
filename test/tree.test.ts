@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { LineageEntry } from "../client/host-feed";
-import { buildForest, type ShownWorkspace, type TreeNode } from "../client/tree";
+import { buildForest, groupedCounts, type ShownWorkspace, type TreeNode } from "../client/tree";
 
 const HOST = "h";
 
@@ -220,6 +220,25 @@ function parentsByKey(nodes: readonly TreeNode[]): Map<string, string | null> {
   ];
   return new Map(nodes.flatMap((node) => walk(node, null)));
 }
+
+describe("groupedCounts", () => {
+  test("counts every shown workspace under a group, through archived heads, and skips leaves", () => {
+    const tree = forest({
+      shown: [
+        { id: "O", createdAt: 1 },
+        { id: "A", createdBy: "O", createdAt: 2 },
+        { id: "B", createdBy: "A", createdAt: 3 },
+        { id: "Y", createdBy: "X", createdAt: 5 },
+      ],
+      archived: [{ id: "X", createdBy: "O", createdAt: 4 }],
+    });
+    const counts = groupedCounts(tree);
+    assert.equal(counts.get(reference("O").key), 3);
+    assert.equal(counts.get(reference("A").key), 1);
+    assert.equal(counts.has(reference("B").key), false);
+    assert.equal(counts.size, 2);
+  });
+});
 
 describe("buildForest on random forests", () => {
   const seeds = Array.from({ length: 20_000 }, (_, index) => index + 1);

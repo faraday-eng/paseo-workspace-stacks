@@ -24,6 +24,9 @@ export interface DialogSession {
   id: number;
 }
 
+/** How many sessions each workspace's group holds, by reference key; read live by the dialogs. */
+export type GroupedCounts = ReadonlyMap<string, number>;
+
 /** An archive the user asked for, with what it would cost; empty reasons archive at once. */
 export interface ArchiveRequest {
   reference: WorkspaceRef;
@@ -35,12 +38,14 @@ export type ArchiveConfirmation = DialogSession;
 
 interface DetailsPanelProps {
   target: DetailsTarget | null;
+  groupedCounts: GroupedCounts;
   hostLabelFor: HostLabelFor;
   theme: PluginTheme;
 }
 
 interface DetailsContentProps {
   reference: WorkspaceRef;
+  groupedCount: number | null;
   hostLabelFor: HostLabelFor;
   theme: PluginTheme;
 }
@@ -55,6 +60,7 @@ interface DetailLineProps {
 
 interface ActionsModalProps {
   session: DialogSession | null;
+  groupedCounts: GroupedCounts;
   onOpenChange(open: boolean): void;
   startMove(reference: WorkspaceRef): void;
   startRename(reference: WorkspaceRef): void;
@@ -64,6 +70,7 @@ interface ActionsModalProps {
 
 interface ActionsProps {
   reference: WorkspaceRef;
+  groupedCount: number | null;
   close(): void;
   startMove(reference: WorkspaceRef): void;
   startRename(reference: WorkspaceRef): void;
@@ -71,8 +78,9 @@ interface ActionsProps {
   theme: PluginTheme;
 }
 
-interface OpenActionsProps extends Omit<ActionsProps, "reference"> {
+interface OpenActionsProps extends Omit<ActionsProps, "reference" | "groupedCount"> {
   session: DialogSession | null;
+  groupedCounts: GroupedCounts;
 }
 
 interface ActionItemProps {
@@ -129,22 +137,21 @@ function useOverlayStyles(theme: PluginTheme) {
   return useMemo(() => {
     const size = fontSizes(theme);
     return {
+      // Flush with the sidebar edge, so the rows it covers don't show around it.
       panel: {
         position: "absolute" as const,
-        left: 8,
-        right: 8,
+        left: 0,
+        right: 0,
         zIndex: 10,
-        padding: 10,
-        gap: 6,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
+        paddingVertical: 10,
+        paddingHorizontal: 16,
         backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.border,
         overflow: "hidden" as const,
       },
       content: { gap: 6 },
-      top: { top: 8 },
-      bottom: { bottom: 8 },
+      top: { top: 0, borderBottomWidth: 1 },
+      bottom: { bottom: 0, borderTopWidth: 1 },
       title: { color: theme.colors.foreground, fontSize: size.base, fontWeight: "600" as const },
       line: { flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 6 },
       lineIcon: { paddingTop: 2 },
@@ -215,7 +222,7 @@ function diffLine(diffStat: PluginWorkspaceSnapshot["diffStat"]): string | null 
  * row. A plugin view can't draw beside the sidebar as Paseo's card does, and a card under the row
  * would be covered by the rows after it. It never takes the pointer, so hover stays on the row.
  */
-export function DetailsPanel({ target, hostLabelFor, theme }: DetailsPanelProps) {
+export function DetailsPanel({ target, groupedCounts, hostLabelFor, theme }: DetailsPanelProps) {
   const styles = useOverlayStyles(theme);
   if (target === null) {
     return null;
@@ -229,12 +236,17 @@ export function DetailsPanel({ target, hostLabelFor, theme }: DetailsPanelProps)
       ]}
       pointerEvents="none"
     >
-      <DetailsContent reference={target.reference} hostLabelFor={hostLabelFor} theme={theme} />
+      <DetailsContent
+        reference={target.reference}
+        groupedCount={groupedCounts.get(target.reference.key) ?? null}
+        hostLabelFor={hostLabelFor}
+        theme={theme}
+      />
     </View>
   );
 }
 
-function DetailsContent({ reference, hostLabelFor, theme }: DetailsContentProps) {
+function DetailsContent({ reference, groupedCount, hostLabelFor, theme }: DetailsContentProps) {
   const styles = useOverlayStyles(theme);
   const workspace = useWorkspace(reference);
   const pullRequest = usePullRequest(reference);
@@ -251,7 +263,8 @@ function DetailsContent({ reference, hostLabelFor, theme }: DetailsContentProps)
     shortenMiddle({ text, lines, width, fontSize });
   return (
     <View onLayout={measure} style={styles.content}>
-      <Text numberOfLines={1} style={styles.title}>
+      {/* Up to three lines: on a narrow sidebar this is where a squeezed title can be read. */}
+      <Text numberOfLines={3} style={styles.title}>
         {workspace.title ?? workspace.name}
       </Text>
       {/* Most wanted first, each fitted to its lines: a short sidebar clips from the bottom. */}
@@ -261,6 +274,7 @@ function DetailsContent({ reference, hostLabelFor, theme }: DetailsContentProps)
         lines={1}
         theme={theme}
       />
+      <DetailLine icon="Layers" text={groupedLine(groupedCount)} lines={1} theme={theme} />
       <DetailLine
         icon="GitBranch"
         text={fit({ text: workspace.branch, lines: 2 })}
@@ -283,6 +297,13 @@ function DetailsContent({ reference, hostLabelFor, theme }: DetailsContentProps)
       <DetailLine icon="FileDiff" text={diffLine(workspace.diffStat)} lines={1} theme={theme} />
     </View>
   );
+}
+
+function groupedLine(groupedCount: number | null): string | null {
+  if (groupedCount === null) {
+    return null;
+  }
+  return groupedCount === 1 ? "1 grouped session" : `${groupedCount} grouped sessions`;
 }
 
 function DetailLine({ icon, text, lines, theme }: DetailLineProps) {
@@ -390,6 +411,7 @@ export function useArchiveReasons(reference: WorkspaceRef): string[] {
 /** The row's actions, opened by right-click or long-press: those of Paseo's own row menu that plugins can do. */
 export function ActionsModal({
   session,
+  groupedCounts,
   onOpenChange,
   startMove,
   startRename,
@@ -401,6 +423,7 @@ export function ActionsModal({
       <Modal.Content>
         <OpenActions
           session={session}
+          groupedCounts={groupedCounts}
           close={() => onOpenChange(false)}
           startMove={startMove}
           startRename={startRename}
@@ -412,15 +435,23 @@ export function ActionsModal({
   );
 }
 
-function OpenActions({ session, ...rest }: OpenActionsProps) {
+function OpenActions({ session, groupedCounts, ...rest }: OpenActionsProps) {
   if (session === null) {
     return null;
   }
-  return <Actions key={session.id} reference={session.reference} {...rest} />;
+  return (
+    <Actions
+      key={session.id}
+      reference={session.reference}
+      groupedCount={groupedCounts.get(session.reference.key) ?? null}
+      {...rest}
+    />
+  );
 }
 
 function Actions({
   reference,
+  groupedCount,
   close,
   startMove,
   startRename,
@@ -454,6 +485,7 @@ function Actions({
       <Text numberOfLines={2} style={styles.title}>
         {workspace.title ?? workspace.name}
       </Text>
+      <DetailLine icon="Layers" text={groupedLine(groupedCount)} lines={1} theme={theme} />
       <CopyBranchItem branch={workspace.branch} copy={copy} theme={theme} />
       <ActionItem
         icon="Copy"

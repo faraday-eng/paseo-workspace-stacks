@@ -311,6 +311,19 @@ export function firstShownWorkspace(node: TreeNode): WorkspaceRef | null {
   return node.children.map(firstShownWorkspace).find((reference) => reference !== null) ?? null;
 }
 
+/** How many shown workspaces each workspace with a group has under it, by reference key. */
+export function groupedCounts(forest: readonly TreeNode[]): ReadonlyMap<string, number> {
+  return new Map(forest.flatMap(groupedCountEntries));
+}
+
+function groupedCountEntries(node: TreeNode): [string, number][] {
+  const below = node.children.flatMap(groupedCountEntries);
+  if (node.kind !== "workspace" || node.children.length === 0) {
+    return below;
+  }
+  return [[node.reference.key, countDescendants(node)], ...below];
+}
+
 /** The shown workspaces under a node, at any depth. */
 export function countDescendants(node: TreeNode): number {
   return node.children.reduce(

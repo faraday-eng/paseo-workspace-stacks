@@ -10,20 +10,31 @@ export interface FontSizes {
   sm: number;
 }
 
+/** The chevron column's width: the chevron's box (icon plus padding) at the current text size. */
+export function chevronGutterWidth(theme: PluginTheme): number {
+  return fontSizes(theme).sm + 10;
+}
+
 /** The user's Appearance text sizes, with Paseo's defaults for hosts that don't send them. */
 export function fontSizes(theme: PluginTheme): FontSizes {
   return { base: theme.fontSize?.base ?? 14, sm: theme.fontSize?.sm ?? 12 };
 }
 
-// Paseo's sidebar dots: a finished workspace shows none.
-const dotColor: Record<WorkspaceIndicator, ThemeColor | null> = {
+// Paseo's sidebar dots: a finished workspace shows none. Running and waiting are Paseo's running
+// blue, which the plugin theme doesn't carry (its accent is green or orange in some themes).
+const dotColor: Record<WorkspaceIndicator, ThemeColor | "running" | null> = {
   needs_input: "statusWarning",
   failed: "statusDanger",
-  running: "accent",
-  waiting: "accent",
+  running: "running",
+  waiting: "running",
   attention: "statusSuccess",
   done: null,
 };
+
+/** Paseo's running blue for the theme's light or dark scheme. */
+export function runningColor(theme: PluginTheme): string {
+  return isDarkTheme(theme) ? "#5caaf6" : "#268ae0";
+}
 
 const DOT_SIZE = 8;
 
@@ -38,7 +49,8 @@ export function StatusDot({ indicator, theme }: StatusDotProps) {
   if (color === null) {
     return <View style={dotBox} />;
   }
-  return <View style={[dotBox, { backgroundColor: theme.colors[color] }]} />;
+  const fill = color === "running" ? runningColor(theme) : theme.colors[color];
+  return <View style={[dotBox, { backgroundColor: fill }]} />;
 }
 
 const dotBox = { width: DOT_SIZE, height: DOT_SIZE, borderRadius: DOT_SIZE / 2 } as const;
@@ -110,6 +122,16 @@ const fillOpacity = {
   light: { hover: 0.07, selected: 0.145 },
 } as const;
 
+/** Light text means a dark theme; a theme whose text colour can't be read counts as light. */
+export function isDarkTheme(theme: PluginTheme): boolean {
+  const rgb = parseHex(theme.colors.foreground);
+  if (rgb === null) {
+    return false;
+  }
+  const [red, green, blue] = rgb;
+  return (red + green + blue) / 3 > 128;
+}
+
 /** Paseo's sidebar row hover and selected fills, approximated from the plugin theme. */
 export function rowFills(theme: PluginTheme): RowFills {
   const rgb = parseHex(theme.colors.foreground);
@@ -117,8 +139,7 @@ export function rowFills(theme: PluginTheme): RowFills {
     return { hover: theme.colors.surface1, selected: theme.colors.surface2 };
   }
   const [red, green, blue] = rgb;
-  // Light text means a dark theme.
-  const scheme = (red + green + blue) / 3 > 128 ? "dark" : "light";
+  const scheme = isDarkTheme(theme) ? "dark" : "light";
   const opacity = fillOpacity[scheme];
   return {
     hover: `rgba(${red}, ${green}, ${blue}, ${opacity.hover})`,

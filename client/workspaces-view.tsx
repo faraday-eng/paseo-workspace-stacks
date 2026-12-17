@@ -12,20 +12,21 @@ import {
   type SettingsState,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ProjectIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon, Modal, ProjectIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { collapsedGroups } from "../shared/collapsed-groups";
 import { groupUnderOf } from "../shared/group-under";
 import { MoveUnderModal, type MoveSession } from "./move-under";
 import { RenameModal, type RenameSession } from "./rename";
 import { byMostRecentActivity, isShownInSidebar } from "./activity";
-import { fontSizes, hostIconName } from "./glyphs";
+import { chevronGutterWidth, fontSizes, hostIconName, rowFills } from "./glyphs";
 import { HostFeed, useLineages } from "./host-feed";
 import {
   addressKey,
   buildForest,
   countDescendants,
+  groupedCounts,
   type ShownWorkspace,
   firstShownWorkspace,
   type TreeNode,
@@ -50,7 +51,7 @@ import {
 
 const AGE_REFRESH_MS = 30_000;
 // Deeper levels stop indenting so a long chain still fits a narrow sidebar.
-const MAX_INDENTED_DEPTH = 3;
+const MAX_INDENTED_DEPTH = 2;
 
 interface CollapsedGroups {
   isCollapsed(key: string): boolean;
@@ -68,6 +69,8 @@ interface ViewContext {
 }
 
 interface SectionContext extends ViewContext {
+  /** Whether any group in the section has children, so rows keep a chevron column. */
+  hasGroups: boolean;
   /** Address keys of the section's projects, one per host it is on. */
   sectionProjectKeys: ReadonlySet<string>;
 }
@@ -88,10 +91,22 @@ interface ProjectHeadingProps {
 }
 
 interface NewWorkspaceButtonProps {
-  project: ProjectRef;
+  projects: readonly ProjectRef[];
   projectTitle: string;
-  showHost: boolean;
   view: PluginSidebarViewProps;
+}
+
+interface HostChoiceProps {
+  project: ProjectRef;
+  choose(project: ProjectRef): void;
+  view: PluginSidebarViewProps;
+}
+
+interface HeadingButtonProps {
+  label: string;
+  onPress(): void;
+  theme: PluginTheme;
+  children: ReactNode;
 }
 
 interface ProjectIconSlotProps {
@@ -154,15 +169,37 @@ function useStyles(theme: PluginTheme) {
         paddingTop: 16,
         paddingBottom: 6,
       },
-      projectTitle: { flex: 1, color: theme.colors.foreground, fontSize: size.base },
-      newWorkspace: { flexDirection: "row" as const, alignItems: "center" as const, gap: 2 },
+      // With one "+" and the chevron, the heading's buttons are few and fixed; the name keeps a
+      // couple of characters.
+      projectTitle: {
+        flex: 1,
+        minWidth: size.base * 2,
+        color: theme.colors.foreground,
+        fontSize: size.base,
+      },
+      headingButton: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 2,
+        padding: 2,
+        borderRadius: 6,
+      },
+      hostChoiceIcon: { flexShrink: 0 },
+      hostChoiceBody: { flexShrink: 1, marginLeft: 8, paddingVertical: 2 },
+      hostChoiceText: { color: theme.colors.foreground, fontSize: size.base },
+      hostChoicePath: { color: theme.colors.foregroundMuted, fontSize: size.sm },
+      headingButtonHovered: { backgroundColor: rowFills(theme).selected },
+      // The guide line runs under the parent's chevron, the way a file tree draws one: past the
+      // row's margin and padding (16) to the middle of the chevron column.
       indentedChildren: {
-        marginLeft: 23,
-        paddingLeft: 4,
+        marginLeft: 15 + chevronGutterWidth(theme) / 2,
+        paddingLeft: 0,
         borderLeftWidth: 1,
         borderLeftColor: theme.colors.border,
       },
-      flatChildren: { borderLeftWidth: 1, borderLeftColor: theme.colors.border },
+      // Past the indented levels, children line up with their parent and draw no further guide, so a
+      // long chain can't push rows off the sidebar.
+      flatChildren: {},
       iconSize: size.sm,
       projectIconSize: size.base + 4,
     };
@@ -375,12 +412,17 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
       ),
     [projectsByName],
   );
+  const forest = useMemo(
+    () =>
+      buildForest({
+        shown,
+        lineageByHost,
+        activityRankByRefKey: new Map(byActivity.map((reference, index) => [reference.key, index])),
+      }),
+    [shown, byActivity, lineageByHost],
+  );
+  const groupedCountByKey = useMemo(() => groupedCounts(forest), [forest]);
   const roots = useMemo(() => {
-    const forest = buildForest({
-      shown,
-      lineageByHost,
-      activityRankByRefKey: new Map(byActivity.map((reference, index) => [reference.key, index])),
-    });
     return rootsBySection({
       forest,
       projectKeyByWorkspaceRefKey: new Map(
@@ -390,7 +432,7 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
       ),
       sectionByProjectKey,
     });
-  }, [shown, byActivity, workspacesByProject, sectionByProjectKey, lineageByHost]);
+  }, [forest, workspacesByProject, sectionByProjectKey]);
   // Each opening of the picker gets its own id, so a move that lands after the picker was closed
   // and reopened, even for the same workspace, doesn't close the new one.
   const [moving, setMoving] = useState<MoveSession | null>(null);
@@ -470,7 +512,8 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
         return;
       }
       const edge = rowCenterY > y + height / 2 ? "top" : "bottom";
-      setDetails({ reference, edge, maxHeight: Math.max(0, height - 16) });
+      // Leave a strip of the list visible beyond the panel, so it never fills the sidebar.
+      setDetails({ reference, edge, maxHeight: Math.max(0, height - 24) });
     });
   }, []);
   const hideDetails = useCallback((reference: WorkspaceRef) => {
@@ -504,6 +547,7 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
         />
         <ActionsModal
           session={actionsSession}
+          groupedCounts={groupedCountByKey}
           onOpenChange={stopActions}
           startMove={startMove}
           startRename={startRename}
@@ -529,7 +573,12 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
           />
         ))}
       </ScrollView>
-      <DetailsPanel target={details} hostLabelFor={hostLabelFor} theme={view.theme} />
+      <DetailsPanel
+        target={details}
+        groupedCounts={groupedCountByKey}
+        hostLabelFor={hostLabelFor}
+        theme={view.theme}
+      />
     </View>
   );
 }
@@ -577,8 +626,12 @@ function ProjectSection({ title, projects, roots, context }: ProjectSectionProps
   const isCollapsed = context.collapsed.isCollapsed(collapseKey);
   const toggle = useCallback(() => context.collapsed.toggle(collapseKey), [context, collapseKey]);
   const sectionContext = useMemo(
-    () => ({ ...context, sectionProjectKeys: new Set(projects.map(addressKey)) }),
-    [context, projects],
+    () => ({
+      ...context,
+      sectionProjectKeys: new Set(projects.map(addressKey)),
+      hasGroups: roots.some((root) => root.children.length > 0),
+    }),
+    [context, projects, roots],
   );
   const shownRoots = isCollapsed ? [] : roots;
   return (
@@ -599,7 +652,6 @@ function ProjectSection({ title, projects, roots, context }: ProjectSectionProps
 
 function ProjectHeading({ title, projects, collapsed, toggle, view }: ProjectHeadingProps) {
   const styles = useStyles(view.theme);
-  const showHost = projects.length > 1;
   const [firstProject] = projects;
   const chevron = collapsed ? "ChevronRight" : "ChevronDown";
   const action = collapsed ? "Expand" : "Collapse";
@@ -609,24 +661,33 @@ function ProjectHeading({ title, projects, collapsed, toggle, view }: ProjectHea
       <Text accessibilityRole="header" numberOfLines={1} style={styles.projectTitle}>
         {title}
       </Text>
-      {projects.map((project) => (
-        <NewWorkspaceButton
-          key={project.key}
-          project={project}
-          projectTitle={title}
-          showHost={showHost}
-          view={view}
-        />
-      ))}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${action} ${title}`}
-        hitSlop={6}
-        onPress={toggle}
-      >
+      <NewWorkspaceButton projects={projects} projectTitle={title} view={view} />
+      <HeadingButton label={`${action} ${title}`} onPress={toggle} theme={view.theme}>
         <Icon name={chevron} size={styles.iconSize + 2} color={view.theme.colors.foregroundMuted} />
-      </Pressable>
+      </HeadingButton>
     </View>
+  );
+}
+
+/** A project heading button that reads as a button when pointed at, like the row buttons. */
+function HeadingButton({ label, onPress, theme, children }: HeadingButtonProps) {
+  const styles = useStyles(theme);
+  const [hovered, setHovered] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={4}
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      style={({ pressed }) => [
+        styles.headingButton,
+        (hovered || pressed) && styles.headingButtonHovered,
+      ]}
+    >
+      {children}
+    </Pressable>
   );
 }
 
@@ -637,26 +698,66 @@ function ProjectIconSlot({ project, title, size }: ProjectIconSlotProps) {
   return <ProjectIcon project={project} size={size} displayName={title} />;
 }
 
-/** One "+" per host the project is on; with several, each shows its host's icon. */
-function NewWorkspaceButton({ project, projectTitle, showHost, view }: NewWorkspaceButtonProps) {
+/**
+ * One "+" however many hosts the project is on, so the heading always fits. With one host it
+ * starts the new workspace there; with several it asks which host.
+ */
+function NewWorkspaceButton({ projects, projectTitle, view }: NewWorkspaceButtonProps) {
+  const styles = useStyles(view.theme);
+  const [choosingHost, setChoosingHost] = useState(false);
+  const [onlyProject] = projects;
+  const press = useCallback(() => {
+    if (projects.length === 1 && onlyProject !== undefined) {
+      view.navigation.openProject(onlyProject);
+      return;
+    }
+    setChoosingHost(true);
+  }, [projects.length, onlyProject, view.navigation]);
+  const choose = useCallback(
+    (project: ProjectRef) => {
+      setChoosingHost(false);
+      view.navigation.openProject(project);
+    },
+    [view.navigation],
+  );
+  return (
+    <>
+      <HeadingButton label={`New workspace in ${projectTitle}`} onPress={press} theme={view.theme}>
+        <Icon name="Plus" size={styles.iconSize + 2} color={view.theme.colors.foregroundMuted} />
+      </HeadingButton>
+      <Modal
+        title={`New workspace in ${projectTitle}`}
+        open={choosingHost}
+        onOpenChange={setChoosingHost}
+      >
+        <Modal.Content>
+          {projects.map((project) => (
+            <HostChoice key={project.key} project={project} choose={choose} view={view} />
+          ))}
+        </Modal.Content>
+      </Modal>
+    </>
+  );
+}
+
+/** A host and the repository's folder on it, so two same-name repositories can be told apart. */
+function HostChoice({ project, choose, view }: HostChoiceProps) {
   const styles = useStyles(view.theme);
   const hostLabel = useHosts().find((host) => host.serverId === project.hostId)?.label ?? null;
-  const openNewWorkspace = useCallback(
-    () => view.navigation.openProject(project),
-    [view.navigation, project],
-  );
-  const where = hostLabel === null ? "" : ` on ${hostLabel}`;
+  const rootPath = useProject(project, (snapshot) => snapshot.rootPath);
+  const label = hostLabel ?? project.hostId;
+  const accessibilityLabel = [`On ${label}`, rootPath].filter((part) => part !== null).join(", ");
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`New workspace in ${projectTitle}${where}`}
-      hitSlop={4}
-      onPress={openNewWorkspace}
-      style={styles.newWorkspace}
-    >
-      <Icon name="Plus" size={styles.iconSize + 2} color={view.theme.colors.foregroundMuted} />
-      {showHost ? <HostIcon project={project} view={view} /> : null}
-    </Pressable>
+    <HeadingButton label={accessibilityLabel} onPress={() => choose(project)} theme={view.theme}>
+      <View style={styles.hostChoiceIcon}>
+        <HostIcon project={project} view={view} />
+      </View>
+      {/* The whole path, wrapped: same-name repositories can differ anywhere in it. */}
+      <View style={styles.hostChoiceBody}>
+        <Text style={styles.hostChoiceText}>{label}</Text>
+        <Text style={styles.hostChoicePath}>{rootPath}</Text>
+      </View>
+    </HeadingButton>
   );
 }
 
@@ -726,6 +827,7 @@ function NodeRow({ node, expander, context }: NodeRowProps) {
     return (
       <AbsentRow
         title={node.title}
+        chevronGutter={context.hasGroups}
         archived={node.archived}
         otherProject={projectTitleOutsideSection({ projectKey: node.projectKey, context })}
         view={context.view}
@@ -741,6 +843,7 @@ function NodeRow({ node, expander, context }: NodeRowProps) {
       hostLabelFor={context.hostLabelFor}
       sectionProjectKeys={context.sectionProjectKeys}
       expander={expander}
+      chevronGutter={context.hasGroups}
       actions={context.actions}
     />
   );

@@ -42,6 +42,14 @@ export interface LineageEntry {
 
 export type LineageById = ReadonlyMap<string, LineageEntry>;
 
+/** The counts Paseo's own row shows beside its title. */
+export interface AgentCounts {
+  /** Subagents and background work the workspace's agents are waiting on. */
+  waitingOn: number;
+  /** Recurring heartbeats the workspace's agents have. */
+  heartbeats: number;
+}
+
 /** Commits on the branch that its remote may not have. */
 export type UnpushedCommits =
   | { kind: "unknown" }
@@ -65,6 +73,8 @@ interface HostFeedData {
   pullRequests: ReadonlyMap<string, PullRequestSummary>;
   /** What Git reported for each listed workspace; a missing entry means not known yet. */
   gitStates: ReadonlyMap<string, GitState>;
+  /** What each listed workspace's agents are waiting on, and their heartbeats. */
+  agentCounts: ReadonlyMap<string, AgentCounts>;
   /** Never shrinks during the app session, so an archived creator keeps its title and parent. */
   lineage: LineageById;
 }
@@ -100,6 +110,7 @@ const WORKSPACE_PAGE_LIMIT = 200;
 const emptyFeed: HostFeedData = {
   pullRequests: new Map(),
   gitStates: new Map(),
+  agentCounts: new Map(),
   lineage: new Map(),
 };
 
@@ -230,7 +241,14 @@ function withSnapshot({ previous, workspaces }: WithSnapshotInput): HostFeedData
   const gitStates = new Map(
     workspaces.map((workspace): [string, GitState] => [workspace.id, gitStateOf(workspace)]),
   );
-  return { pullRequests, gitStates, lineage };
+  const agentCounts = new Map(
+    workspaces.map((workspace): [string, AgentCounts] => [workspace.id, agentCountsOf(workspace)]),
+  );
+  return { pullRequests, gitStates, agentCounts, lineage };
+}
+
+function agentCountsOf(workspace: WorkspaceDescriptor): AgentCounts {
+  return { waitingOn: workspace.waitingOn ?? 0, heartbeats: workspace.heartbeatCount ?? 0 };
 }
 
 // Only Git's own isDirty says whether there are uncommitted changes. The diff stat compares
@@ -276,7 +294,8 @@ function withWorkspace({ previous, workspace }: WithWorkspaceInput): HostFeedDat
   }
   const lineage = new Map(previous.lineage).set(workspace.id, lineageEntry(workspace));
   const gitStates = new Map(previous.gitStates).set(workspace.id, gitStateOf(workspace));
-  return { pullRequests, gitStates, lineage };
+  const agentCounts = new Map(previous.agentCounts).set(workspace.id, agentCountsOf(workspace));
+  return { pullRequests, gitStates, agentCounts, lineage };
 }
 
 function withoutWorkspace({ previous, workspaceId }: WithoutWorkspaceInput): HostFeedData {
@@ -284,12 +303,26 @@ function withoutWorkspace({ previous, workspaceId }: WithoutWorkspaceInput): Hos
   pullRequests.delete(workspaceId);
   const gitStates = new Map(previous.gitStates);
   gitStates.delete(workspaceId);
+  const agentCounts = new Map(previous.agentCounts);
+  agentCounts.delete(workspaceId);
   const entry = previous.lineage.get(workspaceId);
   if (entry === undefined) {
-    return { pullRequests, gitStates, lineage: previous.lineage };
+    return { pullRequests, gitStates, agentCounts, lineage: previous.lineage };
   }
   const lineage = new Map(previous.lineage).set(workspaceId, markArchived(entry));
-  return { pullRequests, gitStates, lineage };
+  return { pullRequests, gitStates, agentCounts, lineage };
+}
+
+const noAgentCounts: AgentCounts = { waitingOn: 0, heartbeats: 0 };
+
+/** What the workspace's agents are waiting on, and their heartbeats, from its host's feed. */
+export function useAgentCounts(reference: WorkspaceRef): AgentCounts {
+  const counts = useQuery({
+    queryKey: hostFeedQueryKey(reference.hostId),
+    ...feedQueryOptions,
+    select: (feed: HostFeedData) => feed.agentCounts.get(reference.id) ?? noAgentCounts,
+  });
+  return counts.data ?? noAgentCounts;
 }
 
 /** The workspace's Git state from its host's feed, or null before the feed has listed it. */
