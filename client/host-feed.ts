@@ -42,9 +42,29 @@ export interface LineageEntry {
 
 export type LineageById = ReadonlyMap<string, LineageEntry>;
 
+/** Commits on the branch that its remote may not have. */
+export type UnpushedCommits =
+  | { kind: "unknown" }
+  | { kind: "counted"; count: number }
+  /**
+   * The branch has no upstream but has a PR, so it was pushed and its remote deleted, as GitHub
+   * does on merge. Commits ahead of the base may be squash-merged already, or new since.
+   */
+  | { kind: "remoteGone"; aheadOfBase: number };
+
+/** A workspace's Git state as far as archiving cares; null where Git hasn't reported it. */
+export interface GitState {
+  uncommittedChanges: boolean | null;
+  unpushedCommits: UnpushedCommits;
+  /** On no branch; commits made there are reachable from no ref once the worktree goes. */
+  detachedHead: boolean;
+}
+
 /** One host's workspaces, by workspace id. */
 interface HostFeedData {
   pullRequests: ReadonlyMap<string, PullRequestSummary>;
+  /** What Git reported for each listed workspace; a missing entry means not known yet. */
+  gitStates: ReadonlyMap<string, GitState>;
   /** Never shrinks during the app session, so an archived creator keeps its title and parent. */
   lineage: LineageById;
 }
@@ -77,7 +97,11 @@ interface WithoutWorkspaceInput {
 // The daemon caps a workspace page at 200; active workspaces per host are far fewer.
 const WORKSPACE_PAGE_LIMIT = 200;
 
-const emptyFeed: HostFeedData = { pullRequests: new Map(), lineage: new Map() };
+const emptyFeed: HostFeedData = {
+  pullRequests: new Map(),
+  gitStates: new Map(),
+  lineage: new Map(),
+};
 
 function hostFeedQueryKey(hostId: string) {
   return ["workspace-stacks", "host-feed", hostId] as const;
@@ -148,6 +172,9 @@ async function followHost({ queryClient, hostId, stopped }: FollowInput) {
   stopped.addEventListener(
     "abort",
     () => {
+      // The host went offline or the view closed: its Git state may change before the next
+      // snapshot, so archive treats it as unknown until then. Titles and creators are kept.
+      update((previous) => ({ ...previous, gitStates: new Map() }));
       unsubscribe();
       list.subscription.release().catch((error: unknown) => {
         console.error(`[workspace-stacks] releasing the feed for ${hostId} failed`, error);
@@ -200,7 +227,43 @@ function withSnapshot({ previous, workspaces }: WithSnapshotInput): HostFeedData
       lineageEntry(workspace),
     ]),
   ]);
-  return { pullRequests, lineage };
+  const gitStates = new Map(
+    workspaces.map((workspace): [string, GitState] => [workspace.id, gitStateOf(workspace)]),
+  );
+  return { pullRequests, gitStates, lineage };
+}
+
+// Only Git's own isDirty says whether there are uncommitted changes. The diff stat compares
+// against the merge base, so it counts committed changes too and can't stand in for it.
+function gitStateOf(workspace: WorkspaceDescriptor): GitState {
+  const git = workspace.gitRuntime ?? null;
+  return {
+    uncommittedChanges: git?.isDirty ?? null,
+    unpushedCommits: unpushedCommitsOf(workspace),
+    detachedHead: git !== null && git.currentBranch === null,
+  };
+}
+
+/**
+ * Commits on the branch that its remote may not have. With an upstream, that is `aheadOfOrigin`.
+ * Without one, a branch with a PR was pushed and its remote deleted, and its commits ahead of the
+ * base can't be told apart from a squash merge; a branch with no PR counts as never pushed.
+ * A missing base comparison (on the base branch itself, or a detached HEAD, which the archive
+ * check reports separately) counts as none.
+ */
+function unpushedCommitsOf(workspace: WorkspaceDescriptor): UnpushedCommits {
+  const git = workspace.gitRuntime ?? null;
+  if (git === null || (git.aheadOfOrigin === undefined && git.aheadBehind === undefined)) {
+    return { kind: "unknown" };
+  }
+  if (typeof git.aheadOfOrigin === "number") {
+    return { kind: "counted", count: git.aheadOfOrigin };
+  }
+  const aheadOfBase = git.aheadBehind?.ahead ?? 0;
+  if (workspace.githubRuntime?.pullRequest) {
+    return { kind: "remoteGone", aheadOfBase };
+  }
+  return { kind: "counted", count: aheadOfBase };
 }
 
 function withWorkspace({ previous, workspace }: WithWorkspaceInput): HostFeedData {
@@ -212,18 +275,31 @@ function withWorkspace({ previous, workspace }: WithWorkspaceInput): HostFeedDat
     pullRequests.set(workspace.id, pullRequest);
   }
   const lineage = new Map(previous.lineage).set(workspace.id, lineageEntry(workspace));
-  return { pullRequests, lineage };
+  const gitStates = new Map(previous.gitStates).set(workspace.id, gitStateOf(workspace));
+  return { pullRequests, gitStates, lineage };
 }
 
 function withoutWorkspace({ previous, workspaceId }: WithoutWorkspaceInput): HostFeedData {
   const pullRequests = new Map(previous.pullRequests);
   pullRequests.delete(workspaceId);
+  const gitStates = new Map(previous.gitStates);
+  gitStates.delete(workspaceId);
   const entry = previous.lineage.get(workspaceId);
   if (entry === undefined) {
-    return { pullRequests, lineage: previous.lineage };
+    return { pullRequests, gitStates, lineage: previous.lineage };
   }
   const lineage = new Map(previous.lineage).set(workspaceId, markArchived(entry));
-  return { pullRequests, lineage };
+  return { pullRequests, gitStates, lineage };
+}
+
+/** The workspace's Git state from its host's feed, or null before the feed has listed it. */
+export function useGitState(reference: WorkspaceRef): GitState | null {
+  const gitState = useQuery({
+    queryKey: hostFeedQueryKey(reference.hostId),
+    ...feedQueryOptions,
+    select: (feed: HostFeedData) => feed.gitStates.get(reference.id) ?? null,
+  });
+  return gitState.data ?? null;
 }
 
 /** Reads the row's pull request from its host's feed; makes no request of its own. */

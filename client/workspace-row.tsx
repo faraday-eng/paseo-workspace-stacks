@@ -8,16 +8,28 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+} from "react";
+import {
+  Platform,
   Pressable,
   Text,
   View,
+  type PressableProps,
   type AccessibilityActionEvent,
   type GestureResponderEvent,
 } from "react-native";
 import { formatAge, lastActivityAt } from "./activity";
 import { fontSizes, hostIconName, rowFills, SpinningIcon, StatusDot } from "./glyphs";
+import { useArchiveReasons, type ArchiveRequest } from "./row-overlays";
 import { addressKey } from "./tree";
 import { controlsCanWaitForHover, isKeyboardFocus } from "./web";
 import { usePullRequest, type PullRequestState, type PullRequestSummary } from "./host-feed";
@@ -61,7 +73,63 @@ interface WorkspaceRowProps {
   /** Address keys of the section's projects; a workspace from another project is tagged. */
   sectionProjectKeys: ReadonlySet<string>;
   expander: Expander | null;
+  actions: RowActions;
+}
+
+/** A hovered row and its vertical centre on screen, so the panel can dock away from it. */
+export interface DetailsRequest {
+  reference: WorkspaceRef;
+  rowCenterY: number;
+}
+
+interface HoverDelayInput {
+  hovered: boolean;
+}
+
+/** What a row asks of the view: dialogs, archiving and the docked details panel. */
+export interface RowActions {
   startMove(reference: WorkspaceRef): void;
+  openActions(reference: WorkspaceRef): void;
+  requestArchive(request: ArchiveRequest): void;
+  showDetails(request: DetailsRequest): void;
+  hideDetails(reference: WorkspaceRef): void;
+}
+
+interface ContextMenuEvent {
+  preventDefault(): void;
+}
+
+// React Native Web forwards onContextMenu (a right-click) on Pressable, though React Native's
+// types don't list it; native ignores it and uses long-press instead.
+const ContextPressable: ComponentType<
+  PressableProps & { onContextMenu?(event: ContextMenuEvent): void }
+> = Pressable;
+
+interface TrailingControlsProps {
+  hovered: boolean;
+  canWaitForHover: boolean;
+  workspace: PluginWorkspaceSnapshot;
+  now: number;
+  startMoving(): void;
+  archive(): void;
+  theme: PluginTheme;
+}
+
+interface ArchiveSlotProps {
+  shown: boolean;
+  archive(): void;
+  theme: PluginTheme;
+}
+
+interface ButtonIconColorInput {
+  /** Hovered directly or pressed. */
+  lit: boolean;
+  theme: PluginTheme;
+}
+
+interface ArchiveButtonProps {
+  archive(): void;
+  theme: PluginTheme;
 }
 
 interface AbsentRowProps {
@@ -116,7 +184,6 @@ interface RowActionsInput {
 }
 
 interface MoveButtonProps {
-  visible: boolean;
   open(): void;
   theme: PluginTheme;
 }
@@ -201,6 +268,26 @@ export function useRowStyles(theme: PluginTheme) {
         gap: 2,
         marginLeft: 8,
       },
+      // Row buttons read as buttons when pointed at: a rounded fill and a brighter icon.
+      button: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        padding: 3,
+        marginLeft: 2,
+        borderRadius: 6,
+      },
+      buttonHovered: { backgroundColor: fills.selected },
+      trailing: { width: 60, height: size.base * 1.4, marginLeft: 4 },
+      trailingLayer: {
+        position: "absolute" as const,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "flex-end" as const,
+      },
+      trailingInline: { flexDirection: "row" as const, alignItems: "center" as const },
       expanderText: { color: theme.colors.foregroundMuted, fontSize: size.sm },
       iconSize: size.sm,
     };
@@ -210,6 +297,7 @@ export function useRowStyles(theme: PluginTheme) {
 const OPEN_PULL_REQUEST_ACTION = "openPullRequest";
 const TOGGLE_GROUP_ACTION = "toggleGroup";
 const MOVE_UNDER_ACTION = "moveUnder";
+const MENU_ACTION = "showMenu";
 
 interface HoverPart {
   onHoverIn(): void;
@@ -217,7 +305,10 @@ interface HoverPart {
 }
 
 interface RowHover {
+  /** Hovered by the pointer, or a button in the row has keyboard focus. */
   hovered: boolean;
+  /** Hovered by the pointer only. */
+  pointerHovered: boolean;
   part(name: string): HoverPart;
 }
 
@@ -226,6 +317,9 @@ interface RowHover {
  * pressable in the row reports its own hover, and the row counts as hovered while any of them is,
  * whatever order the enter and leave events arrive in.
  */
+// Hover parts named with this suffix stand for keyboard focus, not the pointer.
+const FOCUS_SUFFIX = "Focus";
+
 function useRowHover(): RowHover {
   const [hoveredParts, setHoveredParts] = useState<ReadonlySet<string>>(new Set());
   const part = useCallback(
@@ -236,7 +330,14 @@ function useRowHover(): RowHover {
     }),
     [],
   );
-  return useMemo(() => ({ hovered: hoveredParts.size > 0, part }), [hoveredParts, part]);
+  return useMemo(
+    () => ({
+      hovered: hoveredParts.size > 0,
+      pointerHovered: [...hoveredParts].some((name) => !name.endsWith(FOCUS_SUFFIX)),
+      part,
+    }),
+    [hoveredParts, part],
+  );
 }
 
 // Holds only the stable `part` factory, so an inner button's effect doesn't rerun on every hover.
@@ -256,6 +357,31 @@ function useHoverPart(name: string): HoverPart {
   return handlers;
 }
 
+interface ButtonHover extends HoverPart {
+  /** The pointer is on this button itself, not just somewhere in the row. */
+  hovered: boolean;
+}
+
+/** A row button's hover: it keeps the row hovered, and knows when it is hovered directly. */
+function useButtonHover(name: string): ButtonHover {
+  const part = useHoverPart(name);
+  const [hovered, setHovered] = useState(false);
+  return useMemo(
+    () => ({
+      hovered,
+      onHoverIn: () => {
+        setHovered(true);
+        part.onHoverIn();
+      },
+      onHoverOut: () => {
+        setHovered(false);
+        part.onHoverOut();
+      },
+    }),
+    [hovered, part],
+  );
+}
+
 // The row groups its children for screen readers, so the nested link and chevron are also
 // offered as actions on the row.
 function rowAccessibilityActions({ pullRequest, expander, canMove }: RowActionsInput) {
@@ -266,6 +392,7 @@ function rowAccessibilityActions({ pullRequest, expander, canMove }: RowActionsI
     },
     expander && { name: TOGGLE_GROUP_ACTION, label: expanderLabel(expander) },
     canMove ? { name: MOVE_UNDER_ACTION, label: "Move under…" } : null,
+    canMove ? { name: MENU_ACTION, label: "More actions" } : null,
   ];
   return actions.filter((action) => action !== null);
 }
@@ -314,15 +441,47 @@ export function WorkspaceRow({
   hostLabelFor,
   sectionProjectKeys,
   expander,
-  startMove,
+  actions,
 }: WorkspaceRowProps) {
   const styles = useRowStyles(view.theme);
   const workspace = useWorkspace(reference);
   const pullRequest = usePullRequest(reference);
+  const archiveReasonsNow = useArchiveReasons(reference);
   const openPullRequest = useOpenPullRequest();
   const hover = useRowHover();
   const rowHover = hover.part("row");
-  const startMoving = useCallback(() => startMove(reference), [startMove, reference]);
+  const canWaitForHover = controlsCanWaitForHover();
+  const rowView = useRef<View>(null);
+  // Only a pointer hover shows details; keyboard focus on a button doesn't.
+  const settled = useHoverDelay({ hovered: hover.pointerHovered });
+  const { showDetails, hideDetails } = actions;
+  // Measuring the row on screen reads an outside system, so it happens in an effect. The cleanup
+  // hides the details when hover ends or the row goes away (archived, collapsed), and stops a
+  // measurement that lands afterwards from showing them again.
+  useEffect(() => {
+    if (!settled) {
+      return undefined;
+    }
+    const measurement = { cancelled: false };
+    rowView.current?.measureInWindow((_x, y, _width, height) => {
+      if (!measurement.cancelled) {
+        showDetails({ reference, rowCenterY: y + height / 2 });
+      }
+    });
+    return () => {
+      measurement.cancelled = true;
+      hideDetails(reference);
+    };
+  }, [settled, reference, showDetails, hideDetails]);
+  const startMoving = useCallback(() => actions.startMove(reference), [actions, reference]);
+  const showActions = useCallback(() => actions.openActions(reference), [actions, reference]);
+  const showContextMenu = useCallback(
+    (event: ContextMenuEvent) => {
+      event.preventDefault();
+      actions.openActions(reference);
+    },
+    [actions, reference],
+  );
   const open = useCallback(
     () => view.navigation.openWorkspace(reference),
     [view.navigation, reference],
@@ -330,8 +489,10 @@ export function WorkspaceRow({
   if (workspace === null) {
     return null;
   }
+  const archive = () => actions.requestArchive({ reference, reasons: archiveReasonsNow });
   const title = workspace.title ?? workspace.name;
   const isActive = view.active.workspace?.key === reference.key;
+  const hostLabel = hostLabelFor(workspace.hostId);
   const accessibilityLabel = [title, workspace.indicatorLabel, pullRequestDescription(pullRequest)]
     .filter((part): part is string => part !== null)
     .join(", ");
@@ -346,51 +507,181 @@ export function WorkspaceRow({
     }
     if (event.nativeEvent.actionName === MOVE_UNDER_ACTION) {
       startMoving();
+      return;
+    }
+    if (event.nativeEvent.actionName === MENU_ACTION) {
+      showActions();
     }
   };
   const otherProject = projectOutsideSection({ project: workspace.project, sectionProjectKeys });
   return (
     <RowHoverContext.Provider value={hover.part}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Open ${accessibilityLabel}`}
-        accessibilityActions={rowAccessibilityActions({ pullRequest, expander, canMove: true })}
-        onAccessibilityAction={runAccessibilityAction}
-        onPress={open}
-        onHoverIn={rowHover.onHoverIn}
-        onHoverOut={rowHover.onHoverOut}
-        style={({ pressed }) => [
-          styles.row,
-          hover.hovered && styles.hoveredRow,
-          (isActive || pressed) && styles.activeRow,
-        ]}
-      >
-        <View style={styles.dotColumn}>
-          <StatusDot indicator={workspace.indicator} theme={view.theme} />
-        </View>
-        <View style={styles.body}>
-          <View style={styles.titleLine}>
-            <Text numberOfLines={1} style={styles.title}>
-              {title}
-            </Text>
-            <MoveButton
-              visible={hover.hovered || !controlsCanWaitForHover()}
-              open={startMoving}
+      <View ref={rowView}>
+        <ContextPressable
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${accessibilityLabel}`}
+          accessibilityActions={rowAccessibilityActions({ pullRequest, expander, canMove: true })}
+          onAccessibilityAction={runAccessibilityAction}
+          onPress={open}
+          onLongPress={showActions}
+          onContextMenu={showContextMenu}
+          onHoverIn={rowHover.onHoverIn}
+          onHoverOut={rowHover.onHoverOut}
+          style={({ pressed }) => [
+            styles.row,
+            hover.hovered && styles.hoveredRow,
+            (isActive || pressed) && styles.activeRow,
+          ]}
+        >
+          <View style={styles.dotColumn}>
+            <StatusDot indicator={workspace.indicator} theme={view.theme} />
+          </View>
+          <View style={styles.body}>
+            <View style={styles.titleLine}>
+              <Text numberOfLines={1} style={styles.title}>
+                {title}
+              </Text>
+              <ExpanderSlot expander={expander} theme={view.theme} />
+              <TrailingControls
+                hovered={hover.hovered}
+                canWaitForHover={canWaitForHover}
+                workspace={workspace}
+                now={now}
+                startMoving={startMoving}
+                archive={archive}
+                theme={view.theme}
+              />
+            </View>
+            <MetaLine
+              workspace={workspace}
+              pullRequest={pullRequest}
+              hostLabel={hostLabel}
+              otherProject={otherProject}
               theme={view.theme}
             />
-            <ExpanderSlot expander={expander} theme={view.theme} />
-            <Age workspace={workspace} now={now} theme={view.theme} />
           </View>
-          <MetaLine
-            workspace={workspace}
-            pullRequest={pullRequest}
-            hostLabel={hostLabelFor(workspace.hostId)}
-            otherProject={otherProject}
-            theme={view.theme}
-          />
-        </View>
-      </Pressable>
+        </ContextPressable>
+      </View>
     </RowHoverContext.Provider>
+  );
+}
+
+const HOVER_DELAY_MS = 600;
+
+/** True once the row has been hovered for a moment, as Paseo's own hover card waits. */
+function useHoverDelay({ hovered }: HoverDelayInput): boolean {
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    if (!hovered) {
+      setSettled(false);
+      return;
+    }
+    const timer = setTimeout(() => setSettled(true), HOVER_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [hovered]);
+  return settled;
+}
+
+/**
+ * The right end of the title line, ordered as Paseo's own row: Archive first, then Move under…
+ * where Paseo has its menu button. On a hover device the age gives way to both while the row is
+ * hovered or a button is keyboard-focused; the buttons stay mounted so the pointer can't lose them
+ * on the way, and take no clicks while hidden. Without hover, Move sits beside the age, and Archive
+ * appears only if a mouse hovers the row (a touch laptop); otherwise it is in the actions dialog,
+ * so a stray tap can't archive.
+ */
+function TrailingControls({
+  hovered,
+  canWaitForHover,
+  workspace,
+  now,
+  startMoving,
+  archive,
+  theme,
+}: TrailingControlsProps) {
+  const styles = useRowStyles(theme);
+  if (!canWaitForHover) {
+    return (
+      <View style={styles.trailingInline}>
+        <ArchiveSlot shown={hovered} archive={archive} theme={theme} />
+        <MoveButton open={startMoving} theme={theme} />
+        <Age workspace={workspace} now={now} theme={theme} />
+      </View>
+    );
+  }
+  return (
+    <View style={styles.trailing}>
+      <View style={[styles.trailingLayer, { opacity: hovered ? 0 : 1 }]} pointerEvents="none">
+        <Age workspace={workspace} now={now} theme={theme} />
+      </View>
+      <View
+        style={[styles.trailingLayer, { opacity: hovered ? 1 : 0 }]}
+        pointerEvents={hovered ? "auto" : "none"}
+      >
+        <ArchiveButton archive={archive} theme={theme} />
+        <MoveButton open={startMoving} theme={theme} />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * Archive beside Move on a device without hover, shown while a mouse hovers the row or a button in
+ * it has keyboard focus, so a focused Archive is never invisible. Its space is always kept, so
+ * showing it never shifts the chevron or Move under a pointer about to click.
+ */
+function ArchiveSlot({ shown, archive, theme }: ArchiveSlotProps) {
+  // Native touch can never hover or tab here, so it keeps no space for a button it can't show.
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  return (
+    <View style={{ opacity: shown ? 1 : 0 }} pointerEvents={shown ? "auto" : "none"}>
+      <ArchiveButton archive={archive} theme={theme} />
+    </View>
+  );
+}
+
+function ArchiveButton({ archive, theme }: ArchiveButtonProps) {
+  const styles = useRowStyles(theme);
+  const hover = useButtonHover("archive");
+  const focus = useHoverPart("archiveFocus");
+  const press = useCallback(
+    (event: GestureResponderEvent) => {
+      event.stopPropagation();
+      archive();
+    },
+    [archive],
+  );
+  const showOnKeyboardFocus = useCallback(
+    (event: unknown) => {
+      if (isKeyboardFocus(event)) {
+        focus.onHoverIn();
+      }
+    },
+    [focus],
+  );
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Archive workspace"
+      hitSlop={6}
+      onPressIn={stopRowPress}
+      onPress={press}
+      onHoverIn={hover.onHoverIn}
+      onHoverOut={hover.onHoverOut}
+      onFocus={showOnKeyboardFocus}
+      onBlur={focus.onHoverOut}
+      style={({ pressed }) => [styles.button, (hover.hovered || pressed) && styles.buttonHovered]}
+    >
+      {({ pressed }) => (
+        <Icon
+          name="Archive"
+          size={styles.iconSize + 2}
+          color={buttonIconColor({ lit: hover.hovered || pressed, theme })}
+        />
+      )}
+    </Pressable>
   );
 }
 
@@ -449,9 +740,9 @@ export function AbsentRow({ title, archived, otherProject, view, expander }: Abs
   );
 }
 
-function MoveButton({ visible, open, theme }: MoveButtonProps) {
+function MoveButton({ open, theme }: MoveButtonProps) {
   const styles = useRowStyles(theme);
-  const hover = useHoverPart("move");
+  const hover = useButtonHover("move");
   // Keyboard focus counts as hover, so a focused button is visible.
   const focus = useHoverPart("moveFocus");
   // A mouse click also focuses the button; only keyboard focus should keep it shown.
@@ -470,8 +761,6 @@ function MoveButton({ visible, open, theme }: MoveButtonProps) {
     },
     [open],
   );
-  // Always mounted, only transparent while hidden: unmounting it when the row's hover ends would
-  // remove it in the moment the pointer moves onto it. Mounted, it is also reachable by keyboard.
   return (
     <Pressable
       accessibilityRole="button"
@@ -483,16 +772,26 @@ function MoveButton({ visible, open, theme }: MoveButtonProps) {
       onHoverOut={hover.onHoverOut}
       onFocus={showOnKeyboardFocus}
       onBlur={focus.onHoverOut}
-      style={[styles.expander, { opacity: visible ? 1 : 0 }]}
+      style={({ pressed }) => [styles.button, (hover.hovered || pressed) && styles.buttonHovered]}
     >
-      <Icon name="FolderInput" size={styles.iconSize + 2} color={theme.colors.foregroundMuted} />
+      {({ pressed }) => (
+        <Icon
+          name="FolderInput"
+          size={styles.iconSize + 2}
+          color={buttonIconColor({ lit: hover.hovered || pressed, theme })}
+        />
+      )}
     </Pressable>
   );
 }
 
+function buttonIconColor({ lit, theme }: ButtonIconColorInput): string {
+  return lit ? theme.colors.foreground : theme.colors.foregroundMuted;
+}
+
 function ExpanderButton({ expander, theme }: ExpanderButtonProps) {
   const styles = useRowStyles(theme);
-  const hover = useHoverPart("expander");
+  const hover = useButtonHover("expander");
   const toggle = useCallback(
     (event: GestureResponderEvent) => {
       event.stopPropagation();
@@ -510,10 +809,22 @@ function ExpanderButton({ expander, theme }: ExpanderButtonProps) {
       onPress={toggle}
       onHoverIn={hover.onHoverIn}
       onHoverOut={hover.onHoverOut}
-      style={styles.expander}
+      style={({ pressed }) => [
+        styles.button,
+        styles.expander,
+        (hover.hovered || pressed) && styles.buttonHovered,
+      ]}
     >
-      <Text style={styles.expanderText}>{expander.count}</Text>
-      <Icon name={chevron} size={styles.iconSize} color={theme.colors.foregroundMuted} />
+      {({ pressed }) => (
+        <>
+          <Text style={styles.expanderText}>{expander.count}</Text>
+          <Icon
+            name={chevron}
+            size={styles.iconSize}
+            color={buttonIconColor({ lit: hover.hovered || pressed, theme })}
+          />
+        </>
+      )}
     </Pressable>
   );
 }

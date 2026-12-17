@@ -1,5 +1,6 @@
 import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  usePaseo,
   useHosts,
   useProject,
   useProjects,
@@ -11,12 +12,13 @@ import {
   type SettingsState,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ProjectIcon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ProjectIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { collapsedGroups } from "../shared/collapsed-groups";
 import { groupUnderOf } from "../shared/group-under";
 import { MoveUnderModal, type MoveSession } from "./move-under";
+import { RenameModal, type RenameSession } from "./rename";
 import { byMostRecentActivity, isShownInSidebar } from "./activity";
 import { fontSizes, hostIconName } from "./glyphs";
 import { HostFeed, useLineages } from "./host-feed";
@@ -28,7 +30,23 @@ import {
   firstShownWorkspace,
   type TreeNode,
 } from "./tree";
-import { AbsentRow, WorkspaceRow, type Expander, type HostLabelFor } from "./workspace-row";
+import {
+  AbsentRow,
+  WorkspaceRow,
+  type Expander,
+  type DetailsRequest,
+  type HostLabelFor,
+  type RowActions,
+} from "./workspace-row";
+import {
+  ActionsModal,
+  ArchiveConfirmModal,
+  DetailsPanel,
+  type ArchiveConfirmation,
+  type ArchiveRequest,
+  type DetailsTarget,
+  type DialogSession,
+} from "./row-overlays";
 
 const AGE_REFRESH_MS = 30_000;
 // Deeper levels stop indenting so a long chain still fits a narrow sidebar.
@@ -46,7 +64,7 @@ interface ViewContext {
   hostLabelFor: HostLabelFor;
   /** Section title of each project, by project address key. */
   sectionByProjectKey: ReadonlyMap<string, string>;
-  startMove(reference: WorkspaceRef): void;
+  actions: RowActions;
 }
 
 interface SectionContext extends ViewContext {
@@ -389,31 +407,168 @@ export function WorkspacesView(view: PluginSidebarViewProps) {
       setMoving(null);
     }
   }, []);
+  const [renaming, setRenaming] = useState<RenameSession | null>(null);
+  const lastRenameId = useRef(0);
+  const startRename = useCallback((reference: WorkspaceRef) => {
+    lastRenameId.current += 1;
+    setRenaming({ reference, id: lastRenameId.current });
+  }, []);
+  const finishRename = useCallback((sessionId: number) => {
+    setRenaming((current) => (current?.id === sessionId ? null : current));
+  }, []);
+  const stopRenaming = useCallback((open: boolean) => {
+    if (!open) {
+      setRenaming(null);
+    }
+  }, []);
+  const [actionsSession, setActionsSession] = useState<DialogSession | null>(null);
+  const lastActionsId = useRef(0);
+  const openActions = useCallback((reference: WorkspaceRef) => {
+    lastActionsId.current += 1;
+    setActionsSession({ reference, id: lastActionsId.current });
+  }, []);
+  const stopActions = useCallback((open: boolean) => {
+    if (!open) {
+      setActionsSession(null);
+    }
+  }, []);
+  const archive = useArchive();
+  const [confirmation, setConfirmation] = useState<ArchiveConfirmation | null>(null);
+  const lastConfirmationId = useRef(0);
+  const requestArchive = useCallback(
+    ({ reference, reasons }: ArchiveRequest) => {
+      if (reasons.length === 0) {
+        archive(reference);
+        return;
+      }
+      lastConfirmationId.current += 1;
+      setConfirmation({ reference, id: lastConfirmationId.current });
+    },
+    [archive],
+  );
+  const confirmArchive = useCallback(
+    (confirmed: DialogSession) => {
+      setConfirmation((current) => (current?.id === confirmed.id ? null : current));
+      archive(confirmed.reference);
+    },
+    [archive],
+  );
+  const stopConfirming = useCallback((open: boolean) => {
+    if (!open) {
+      setConfirmation(null);
+    }
+  }, []);
+  const root = useRef<View>(null);
+  const [details, setDetails] = useState<DetailsTarget | null>(null);
+  // The row whose details are wanted. Measuring the root is asynchronous, so a measurement that
+  // lands after the row's hover ended must not show them.
+  const wantedDetails = useRef<string | null>(null);
+  const showDetails = useCallback(({ reference, rowCenterY }: DetailsRequest) => {
+    wantedDetails.current = reference.key;
+    root.current?.measureInWindow((_x, y, _width, height) => {
+      if (wantedDetails.current !== reference.key) {
+        return;
+      }
+      const edge = rowCenterY > y + height / 2 ? "top" : "bottom";
+      setDetails({ reference, edge, maxHeight: Math.max(0, height - 16) });
+    });
+  }, []);
+  const hideDetails = useCallback((reference: WorkspaceRef) => {
+    if (wantedDetails.current === reference.key) {
+      wantedDetails.current = null;
+    }
+    setDetails((current) => (current?.reference.key === reference.key ? null : current));
+  }, []);
+  const actions = useMemo(
+    () => ({ startMove, openActions, requestArchive, showDetails, hideDetails }),
+    [startMove, openActions, requestArchive, showDetails, hideDetails],
+  );
   const context = useMemo(
-    () => ({ view, now, collapsed, hostLabelFor, sectionByProjectKey, startMove }),
-    [view, now, collapsed, hostLabelFor, sectionByProjectKey, startMove],
+    () => ({ view, now, collapsed, hostLabelFor, sectionByProjectKey, actions }),
+    [view, now, collapsed, hostLabelFor, sectionByProjectKey, actions],
   );
   return (
-    <ScrollView>
-      <MoveUnderModal
-        moving={moving}
-        onOpenChange={stopMoving}
-        onMoved={finishMove}
-        theme={view.theme}
-      />
-      {onlineHostIds.map((hostId) => (
-        <HostFeed key={hostId} hostId={hostId} />
-      ))}
-      {projectsByName.map((projectGroup) => (
-        <ProjectSection
-          key={projectGroup.key}
-          title={sectionTitleOf(projectGroup)}
-          projects={projectGroup.items}
-          roots={roots.get(sectionTitleOf(projectGroup)) ?? []}
-          context={context}
+    <View ref={root} style={{ flex: 1 }}>
+      <ScrollView>
+        <RenameModal
+          renaming={renaming}
+          onOpenChange={stopRenaming}
+          onRenamed={finishRename}
+          theme={view.theme}
         />
-      ))}
-    </ScrollView>
+        <MoveUnderModal
+          moving={moving}
+          onOpenChange={stopMoving}
+          onMoved={finishMove}
+          theme={view.theme}
+        />
+        <ActionsModal
+          session={actionsSession}
+          onOpenChange={stopActions}
+          startMove={startMove}
+          startRename={startRename}
+          requestArchive={requestArchive}
+          theme={view.theme}
+        />
+        <ArchiveConfirmModal
+          confirmation={confirmation}
+          onOpenChange={stopConfirming}
+          confirm={confirmArchive}
+          theme={view.theme}
+        />
+        {onlineHostIds.map((hostId) => (
+          <HostFeed key={hostId} hostId={hostId} />
+        ))}
+        {projectsByName.map((projectGroup) => (
+          <ProjectSection
+            key={projectGroup.key}
+            title={sectionTitleOf(projectGroup)}
+            projects={projectGroup.items}
+            roots={roots.get(sectionTitleOf(projectGroup)) ?? []}
+            context={context}
+          />
+        ))}
+      </ScrollView>
+      <DetailsPanel target={details} hostLabelFor={hostLabelFor} theme={view.theme} />
+    </View>
+  );
+}
+
+/**
+ * Archives through Paseo. Paseo's daemon doesn't refuse a risky archive, so the caller confirms
+ * first (see archiveReasons). A failure is shown with the host's reason.
+ */
+function useArchive(): (reference: WorkspaceRef) => void {
+  const paseo = usePaseo();
+  const toast = useToast();
+  // A second click while the first archive is in flight would send a second request, which then
+  // fails after the first worked.
+  const pending = useRef<ReadonlySet<string>>(new Set());
+  return useCallback(
+    (reference: WorkspaceRef) => {
+      if (pending.current.has(reference.key)) {
+        return;
+      }
+      pending.current = new Set([...pending.current, reference.key]);
+      // Resolving the ref can throw when the host has disconnected; inside the chain, that is
+      // reported and clears the pending mark like any other failure.
+      Promise.resolve()
+        .then(() => paseo.workspaces.ref(reference).archive())
+        .then((result) => {
+          if (result.error !== null) {
+            throw new Error(result.error);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error("[workspace-stacks] archiving a workspace failed", error);
+          const reason = error instanceof Error ? error.message : String(error);
+          toast.error(`Couldn't archive: ${reason}`);
+        })
+        .finally(() => {
+          pending.current = new Set([...pending.current].filter((key) => key !== reference.key));
+        });
+    },
+    [paseo, toast],
   );
 }
 
@@ -586,7 +741,7 @@ function NodeRow({ node, expander, context }: NodeRowProps) {
       hostLabelFor={context.hostLabelFor}
       sectionProjectKeys={context.sectionProjectKeys}
       expander={expander}
-      startMove={context.startMove}
+      actions={context.actions}
     />
   );
 }
