@@ -168,9 +168,15 @@ const urgencyRank: Record<WorkspaceIndicator, number> = {
   needs_input: 1,
   attention: 2,
   running: 3,
-  done: 4,
+  waiting: 4,
+  done: 5,
 };
 
+// A newer Paseo can report a status this build doesn't know; rank it with "done".
+function urgencyOf(indicator: WorkspaceIndicator): number {
+  return urgencyRank[indicator] ?? urgencyRank.done;
+}
+
 export function byUrgency(left: PluginWorkspaceSnapshot, right: PluginWorkspaceSnapshot): number {
-  return urgencyRank[left.indicator] - urgencyRank[right.indicator];
+  return urgencyOf(left.indicator) - urgencyOf(right.indicator);
 }

@@ -12,6 +12,7 @@ interface GlyphPresentation {
 
 const statusPresentation: Record<WorkspaceIndicator, GlyphPresentation> = {
   running: { icon: "LoaderCircle", color: "accent" },
+  waiting: { icon: "Hourglass", color: "accent" },
   needs_input: { icon: "CircleAlert", color: "statusWarning" },
   attention: { icon: "CircleDot", color: "statusWarning" },
   failed: { icon: "CircleX", color: "statusDanger" },
@@ -24,7 +25,8 @@ interface StatusGlyphProps {
 }
 
 export function StatusGlyph({ indicator, theme }: StatusGlyphProps) {
-  const presentation = statusPresentation[indicator];
+  // A newer Paseo can report a status this build doesn't know; draw it as "done" rather than crash.
+  const presentation = statusPresentation[indicator] ?? statusPresentation.done;
   const color = theme.colors[presentation.color];
   if (indicator === "running") {
     return <SpinningIcon name={presentation.icon} color={color} />;
