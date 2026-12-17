@@ -8,7 +8,7 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   Pressable,
   Text,
@@ -17,7 +17,7 @@ import {
   type GestureResponderEvent,
 } from "react-native";
 import { formatAge, lastActivityAt } from "./activity";
-import { fontSizes, hostIconName, SpinningIcon, StatusDot } from "./glyphs";
+import { fontSizes, hostIconName, rowFills, SpinningIcon, StatusDot } from "./glyphs";
 import { addressKey } from "./tree";
 import { usePullRequest, type PullRequestState, type PullRequestSummary } from "./host-feed";
 
@@ -139,6 +139,7 @@ interface PullRequestItemProps {
 export function useRowStyles(theme: PluginTheme) {
   return useMemo(() => {
     const size = fontSizes(theme);
+    const fills = rowFills(theme);
     return {
       row: {
         flexDirection: "row" as const,
@@ -148,7 +149,8 @@ export function useRowStyles(theme: PluginTheme) {
         paddingVertical: 8,
         borderRadius: 8,
       },
-      activeRow: { backgroundColor: theme.colors.surface2 },
+      hoveredRow: { backgroundColor: fills.hover },
+      activeRow: { backgroundColor: fills.selected },
       dotColumn: {
         width: 16,
         height: size.base * 1.4,
@@ -261,6 +263,9 @@ export function WorkspaceRow({
   const workspace = useWorkspace(reference);
   const pullRequest = usePullRequest(reference);
   const openPullRequest = useOpenPullRequest();
+  const [isHovered, setIsHovered] = useState(false);
+  const hoverIn = useCallback(() => setIsHovered(true), []);
+  const hoverOut = useCallback(() => setIsHovered(false), []);
   const open = useCallback(
     () => view.navigation.openWorkspace(reference),
     [view.navigation, reference],
@@ -290,7 +295,13 @@ export function WorkspaceRow({
       accessibilityActions={rowAccessibilityActions({ pullRequest, expander })}
       onAccessibilityAction={runAccessibilityAction}
       onPress={open}
-      style={[styles.row, isActive ? styles.activeRow : null]}
+      onHoverIn={hoverIn}
+      onHoverOut={hoverOut}
+      style={({ pressed }) => [
+        styles.row,
+        isHovered && styles.hoveredRow,
+        (isActive || pressed) && styles.activeRow,
+      ]}
     >
       <View style={styles.dotColumn}>
         <StatusDot indicator={workspace.indicator} theme={view.theme} />

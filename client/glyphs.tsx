@@ -82,3 +82,46 @@ export function SpinningIcon({ name, size, color }: SpinningIconProps) {
     </Animated.View>
   );
 }
+
+interface RowFills {
+  hover: string;
+  selected: string;
+}
+
+function parseHex(color: string): [number, number, number] | null {
+  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(color);
+  const long = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(color);
+  const parts = short?.slice(1).map((digit) => digit + digit) ?? long?.slice(1) ?? null;
+  if (parts === null) {
+    return null;
+  }
+  const [red, green, blue] = parts.map((part) => Number.parseInt(part, 16));
+  if (red === undefined || green === undefined || blue === undefined) {
+    return null;
+  }
+  return [red, green, blue];
+}
+
+// Opacities of the text colour that reproduce Paseo's sidebar hover and selected fills, which it
+// derives by stepping the sidebar surface's contrast against the text (1.11 / 1.245 dark,
+// 1.15 / 1.35 light). Plugins aren't given the sidebar surface, so a wash stands in for it.
+const fillOpacity = {
+  dark: { hover: 0.045, selected: 0.09 },
+  light: { hover: 0.07, selected: 0.145 },
+} as const;
+
+/** Paseo's sidebar row hover and selected fills, approximated from the plugin theme. */
+export function rowFills(theme: PluginTheme): RowFills {
+  const rgb = parseHex(theme.colors.foreground);
+  if (rgb === null) {
+    return { hover: theme.colors.surface1, selected: theme.colors.surface2 };
+  }
+  const [red, green, blue] = rgb;
+  // Light text means a dark theme.
+  const scheme = (red + green + blue) / 3 > 128 ? "dark" : "light";
+  const opacity = fillOpacity[scheme];
+  return {
+    hover: `rgba(${red}, ${green}, ${blue}, ${opacity.hover})`,
+    selected: `rgba(${red}, ${green}, ${blue}, ${opacity.selected})`,
+  };
+}
